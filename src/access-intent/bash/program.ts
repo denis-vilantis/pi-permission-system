@@ -13,8 +13,17 @@ import { WordReader } from "./node-text";
 import { type BashReparser, getParser, getWarmBashParser } from "./parser";
 import { ShellVariables } from "./shell-variable-expansion";
 import { withSalvagedRoots } from "./unresolved-salvage";
+import type { WrapperVocabulary } from "./wrapper-analysis";
 
 export type { BashCommand, BashExternalPath, BashPathRuleCandidate };
+
+/** Options shared by every {@link BashProgram} factory. */
+export interface BashProgramOptions {
+  /** An aliased shell tool's working directory (#574). */
+  workdir?: string;
+  /** The config-declared wrapper vocabulary (`bashWrappers`). */
+  wrappers?: WrapperVocabulary;
+}
 
 /**
  * A bash command parsed once into a born-ready representation.
@@ -56,7 +65,7 @@ export class BashProgram {
   static async parse(
     command: string,
     normalizer: PathNormalizer,
-    options?: { workdir?: string },
+    options?: BashProgramOptions,
   ): Promise<BashProgram> {
     return BashProgram.build(await getParser(), command, normalizer, options);
   }
@@ -71,7 +80,7 @@ export class BashProgram {
   static parseSync(
     command: string,
     normalizer: PathNormalizer,
-    options?: { workdir?: string },
+    options?: BashProgramOptions,
   ): BashProgram | null {
     const parser = getWarmBashParser();
     if (!parser) return null;
@@ -83,7 +92,7 @@ export class BashProgram {
     parser: BashReparser,
     command: string,
     normalizer: PathNormalizer,
-    options?: { workdir?: string },
+    options?: BashProgramOptions,
   ): BashProgram {
     const tree = parser.parse(command);
     if (!tree) return new BashProgram(command, [], [], []);
@@ -101,8 +110,15 @@ export class BashProgram {
         return new BashProgram(
           command,
           [
-            ...collectCommands(tree.rootNode, words, argumentSpellings),
-            ...salvaged.flatMap((root) => collectSalvagedCommands(root, words)),
+            ...collectCommands(
+              tree.rootNode,
+              words,
+              argumentSpellings,
+              options?.wrappers,
+            ),
+            ...salvaged.flatMap((root) =>
+              collectSalvagedCommands(root, words, options?.wrappers),
+            ),
           ],
           externalAccesses,
           ruleCandidates,

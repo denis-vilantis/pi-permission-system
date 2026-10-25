@@ -509,3 +509,138 @@ describe("describeToolGate", () => {
     expect(desc.input).toEqual({ path: "/a.ts" });
   });
 });
+
+describe("describeToolGate: the bash session-approval subject", () => {
+  /** The offered bash patterns and label for a check, or undefined when none is offered. */
+  function optionFor(
+    command: string,
+    overrides: Partial<PermissionCheckResult> = {},
+  ): { patterns: string[]; label: string | undefined } | undefined {
+    const check = makeCheckResult("ask", {
+      toolName: "bash",
+      source: "bash",
+      command,
+      ...overrides,
+    });
+    const desc = describeToolGate(
+      makeTcc({ toolName: "bash", input: { command } }),
+      check,
+      makeFormatter(),
+    );
+    const grants = desc.sessionApproval?.grants;
+    return grants === undefined
+      ? undefined
+      : {
+          patterns: grants.map((grant) => grant.pattern),
+          label: desc.promptDetails.sessionLabel,
+        };
+  }
+
+  it("offers the deciding command's rule for an inherited verdict", () => {
+    expect(
+      optionFor("timeout 60 uv run pytest", {
+        floorExemption: "execution-modifier",
+        decidedUnit: "uv run pytest",
+      }),
+    ).toEqual({
+      patterns: ["uv run pytest*"],
+      label: 'Yes, allow bash "uv run pytest*" for this session',
+    });
+  });
+
+  it("offers the inner pattern for a declared wrapper", () => {
+    expect(
+      optionFor("xargs git push", {
+        floorExemption: "declared",
+        decidedUnit: "git push",
+      })?.patterns,
+    ).toEqual(["git push*"]);
+  });
+
+  it("offers the exact unit for a plain floor, never the wrapper wildcard", () => {
+    expect(
+      optionFor("xargs rm -rf build", {
+        floor: "<indirection-bash-wrapper>",
+      })?.patterns,
+    ).toEqual(["xargs rm -rf build"]);
+  });
+
+  it("offers the exact unit for a wrapper the fallback asked about", () => {
+    expect(
+      optionFor("timeout 60 uv run pytest", {
+        executedUnit: "uv run pytest",
+        matchedPattern: "*",
+      })?.patterns,
+    ).toEqual(["timeout 60 uv run pytest"]);
+  });
+
+  it("offers the exact unit for an opaque payload floor", () => {
+    expect(
+      optionFor("bash -c 'rm -rf /tmp/x'", {
+        floor: "<opaque-bash-wrapper>",
+      })?.patterns,
+    ).toEqual(["bash -c 'rm -rf /tmp/x'"]);
+  });
+
+  it("preserves the exact unit's own spacing", () => {
+    expect(
+      optionFor("xargs  rm -rf   build", {
+        floor: "<indirection-bash-wrapper>",
+      })?.patterns,
+    ).toEqual(["xargs  rm -rf   build"]);
+  });
+
+  it("reads the floor from a chain unit when the winner carries none", () => {
+    expect(
+      optionFor("xargs rm -rf build", {
+        askingUnits: [
+          { command: "xargs rm -rf build", floor: "<indirection-bash-wrapper>" },
+        ],
+      })?.patterns,
+    ).toEqual(["xargs rm -rf build"]);
+  });
+
+  it("falls back to the exact unit when an inherited verdict has no decided command", () => {
+    expect(
+      optionFor("timeout 60 uv run pytest", {
+        floorExemption: "execution-modifier",
+      })?.patterns,
+    ).toEqual(["timeout 60 uv run pytest"]);
+  });
+
+  it("offers one exact grant per asking unit of a chain", () => {
+    expect(
+      optionFor("git push x && sudo rm y", {
+        floor: "<indirection-bash-wrapper>",
+        askingUnits: [
+          { command: "git push x" },
+          { command: "sudo rm y", floor: "<indirection-bash-wrapper>" },
+        ],
+      }),
+    ).toEqual({
+      patterns: ["git push x", "sudo rm y"],
+      label: 'Yes, allow bash "git push x", "sudo rm y" for this session',
+    });
+  });
+
+  it("dedupes a repeated asking unit", () => {
+    expect(
+      optionFor("xargs rm -rf build", {
+        askingUnits: [
+          { command: "xargs rm -rf build", floor: "<indirection-bash-wrapper>" },
+          { command: "xargs rm -rf build", floor: "<indirection-bash-wrapper>" },
+        ],
+      })?.patterns,
+    ).toEqual(["xargs rm -rf build"]);
+  });
+
+  it("keeps the arity suggestion for an ordinary bash ask", () => {
+    expect(optionFor("git status --short")?.patterns).toEqual([
+      "git status *",
+    ]);
+  });
+
+  it("offers nothing for a bash ask with no command", () => {
+    expect(optionFor("")).toBeUndefined();
+  });
+});

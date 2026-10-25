@@ -417,6 +417,74 @@
           }
         }
       ]
+    },
+    "bashWrappers": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "floor": {
+            "description": "How this wrapper's own verdict relates to the command it runs: 'ask' floors an allow (the built-in behavior), 'inherit' decides the unit by the subcommand's own bash rules.",
+            "markdownDescription": "How this wrapper's own verdict relates to the command it runs.\n\n- `\"ask\"` (default) is the built-in floor: an `allow` on the wrapper text is clamped up to `ask` unless an audited transparency clause applies.\n- `\"inherit\"` decides the unit by the **subcommand's** own `bash` rules, including when the wrapper matched only the universal fallback (`\"*\": \"ask\"`). A rule that names the wrapper (anything but `*`) still decides first, so `\"sudo *\": \"deny\"` is never weakened.\n\nInheriting accepts what the wrapper hides: `xargs`, `find -exec`, and `parallel` feed operands the path surfaces never see, and `sudo`/`doas` add privilege this package does not model. The review log records `floorExemption: \"declared\"` on every unit this lets through.",
+            "default": "ask",
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "ask"
+              },
+              {
+                "type": "string",
+                "const": "inherit"
+              }
+            ]
+          },
+          "kind": {
+            "description": "'prefix' runs the command that follows the wrapper; 'exec' runs a per-result command after one of execFlags. Defaults to 'prefix'.",
+            "default": "prefix",
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "prefix"
+              },
+              {
+                "type": "string",
+                "const": "exec"
+              }
+            ]
+          },
+          "execFlags": {
+            "description": "For kind 'exec', the flags that begin the subcommand (e.g. ['-exec', '-ok']). Required for a config-declared exec wrapper.",
+            "markdownDescription": "For `kind: \"exec\"`, the flags that begin the subcommand — `['-exec', '-execdir']` for a `find`-like tool. Required: an exec wrapper with no flags would floor a bare call for no reason.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "valueTakingOptions": {
+            "description": "For kind 'prefix', the wrapper options that consume the next word, so a value is not mistaken for the subcommand (e.g. ['-u', '--user']).",
+            "markdownDescription": "For `kind: \"prefix\"`, the wrapper options that consume the next word, so an option's value is not mistaken for the subcommand — `-u` in `sudo -u www-data rm x`. A missing entry misplaces where the subcommand starts, which is a bypass, so declare only options you are sure of.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "leadingOperand": {
+            "description": "For kind 'prefix', the first bare word is an operand (a duration, a lock file) rather than the command.",
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "description": "One config-declared command wrapper: its floor, and — for a command the package does not know — how to find the subcommand it runs."
+      },
+      "description": "Config-declared command wrappers, keyed by command basename: extend the wrapper vocabulary and/or make a wrapper decide by the command it runs.",
+      "markdownDescription": "Config-declared command wrappers, keyed by command **basename** (`rtk`, `xargs`, `sudo`), consulted wherever the built-in `INDIRECTION_WRAPPER_NAMES` table is.\n\nAn entry does one or both of:\n\n- **Extend the vocabulary.** Name a wrapper the package does not know, so its `allow` is floored to `ask` instead of riding a permissive rule ungated. An unknown wrapper is *weaker* than a known one today: bash patterns are anchored, so `git push *: deny` never matches `rtk git push`.\n- **Change the floor.** `floor: \"inherit\"` decides the unit by the subcommand's own rules, like the built-in `time`/`timeout` transparency.\n\n```json\n\"bashWrappers\": {\n  \"rtk\":   { \"floor\": \"inherit\" },\n  \"xargs\": { \"floor\": \"inherit\" },\n  \"mytool\": { \"kind\": \"prefix\", \"floor\": \"inherit\", \"valueTakingOptions\": [\"-o\"] },\n  \"myfind\": { \"kind\": \"exec\", \"execFlags\": [\"-run\"], \"floor\": \"inherit\" }\n}\n```\n\nOnly `floor` is honored for a built-in name: its option arity is package-audited, because a wrong table silently misplaces the subcommand start (`sudo -e`, `time --out`).\n\n**Merge order:** shallow-merge by command name across global → project. A project entry replaces one name's declaration, never clears the rest."
     }
   },
   "additionalProperties": false,

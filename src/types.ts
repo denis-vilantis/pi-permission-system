@@ -52,12 +52,19 @@ export type BashCommandContext =
  * `stdbuf`, `setsid`) changes only how the visible inner command runs, so the
  * unit is decided by that command's own rule whatever it does (#963).
  *
+ * `"declared"` — the operator declared the wrapper `floor: "inherit"` in
+ * `bashWrappers`, accepting that an argument-feed wrapper (`xargs`,
+ * `find -exec`, `sudo`) hides scope the path surfaces cannot see. The peel
+ * still has to reach a literal ordinary command; an inline-shell payload or a
+ * wrapper it cannot see past keeps the floor.
+ *
  * A named reason rather than a boolean, so the review log states *why* a
  * wrapper was let through, and so a later source (a chain verdict, a user
  * declaration) is an added member rather than a second flag. ADR 0013 §11
- * keeps both reasons package-audited; user declarations do not lift the floor.
+ * keeps the audited reasons package-audited; the declared reason is the
+ * operator's explicit acceptance, not a principal's.
  */
-export type FloorExemption = "core-reader" | "execution-modifier";
+export type FloorExemption = "core-reader" | "execution-modifier" | "declared";
 
 export interface PermissionCheckResult {
   toolName: string;
@@ -66,6 +73,16 @@ export interface PermissionCheckResult {
   reason?: string;
   matchedPattern?: string;
   command?: string;
+  /**
+   * The command text whose own `bash` rule decided this unit, when the verdict
+   * came from the command a wrapper runs rather than from the unit text.
+   *
+   * The subject a session grant must record: the inner text is what
+   * `resolveWrapperUnit` resolves on the next call, so a rule on the wrapper
+   * (`xargs *`) answers neither the inner ask nor a replay. Absent when the
+   * unit's own text decided, including a plain floor.
+   */
+  decidedUnit?: string;
   target?: string;
   source: "tool" | "bash" | "mcp" | "skill" | "special" | "default" | "session";
   /** Which source contributed the winning rule. */

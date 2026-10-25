@@ -180,10 +180,16 @@ function resolveCommandUnit(
     agentName,
     resolver,
   );
-  const floored =
-    cmd.wrapperKind && base.state === "allow"
-      ? resolveWrapperUnit(cmd, cmd.wrapperKind, base, agentName, resolver)
-      : base;
+  const wrapperKind = cmd.wrapperKind;
+  const consultsWrapperFloor =
+    wrapperKind !== undefined &&
+    (base.state === "allow" ||
+      (cmd.wrapperFloor === "inherit" &&
+        base.state === "ask" &&
+        base.matchedPattern === "*"));
+  const floored = consultsWrapperFloor
+    ? resolveWrapperUnit(cmd, wrapperKind, base, agentName, resolver)
+    : base;
   const unparsed = floorUnparsedUnit(cmd, command, floored);
   const contextual = cmd.context
     ? { ...unparsed, commandContext: cmd.context }
@@ -251,12 +257,19 @@ function floorToAsk(
  * is clamped up to a synthetic `ask` naming the kind that caused it — unless
  * the enumerator established that the floor has no reason left to hold, in
  * which case the unit is resolved by the rules of the command it runs (ADR 0013
- * §11): its inner command is a proven pure reader (#803), or every wrapper
- * layer only modifies how that command runs (#963).
+ * §11): its inner command is a proven pure reader (#803), every wrapper layer
+ * only modifies how that command runs (#963), or the operator declared the
+ * wrapper `floor: "inherit"` in `bashWrappers`.
  *
- * Only an `allow` reaches here, which is what makes the exemption unable to
- * weaken anything: an explicit `deny` or `ask` on the wrapper is decided before
- * this function is consulted, and no inner rule is read at all.
+ * A unit reaches here on a built-in `allow`, or — for a declared inheriting
+ * wrapper only — on an `ask` the universal fallback raised. In the second case
+ * the operator has said the wrapper's own rule should not decide, so only a
+ * rule that names the wrapper is allowed to override (that one never reaches
+ * this function): `"*": "ask"` no longer masks the inner command's verdict,
+ * which is the gap `timeout 1200 uv run pytest` exposed.
+ *
+ * An explicit `deny` or `ask` on the wrapper is decided before this function is
+ * consulted, and no inner rule is read for it.
  */
 function resolveWrapperUnit(
   cmd: BashCommand,
@@ -267,7 +280,10 @@ function resolveWrapperUnit(
 ): PermissionCheckResult {
   const inner = cmd.floorExemption && cmd.executedUnit;
   if (!inner) {
-    return floorToAsk(base, WRAPPER_SENTINEL[wrapperKind]);
+    // Only an `allow` is raised; a fallback `ask` is already at the floor.
+    return base.state === "allow"
+      ? floorToAsk(base, WRAPPER_SENTINEL[wrapperKind])
+      : base;
   }
   // The inner command's rule decides, but the unit is still what runs: the
   // prompt, the decision value, and the session-approval suggestion all read
@@ -276,6 +292,7 @@ function resolveWrapperUnit(
   return {
     ...resolveOnBashSurface(inner, [], agentName, resolver),
     command: base.command,
+    decidedUnit: inner,
     floorExemption: cmd.floorExemption,
   };
 }

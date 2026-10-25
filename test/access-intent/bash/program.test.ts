@@ -2288,3 +2288,60 @@ describe("BashProgram", () => {
     });
   });
 });
+
+describe("BashProgram: a config-declared wrapper vocabulary", () => {
+  const normalizer = new PathNormalizer(
+    pathFlavorForPlatform(process.platform),
+    process.cwd(),
+  );
+
+  it("classifies a declared prefix wrapper and peels its subcommand", async () => {
+    const program = await BashProgram.parse("rtk git push", normalizer, {
+      wrappers: { rtk: { floor: "inherit" } },
+    });
+    expect(program.commands()).toEqual([
+      {
+        text: "rtk git push",
+        wrapperKind: "indirection",
+        executedUnit: "git push",
+        floorExemption: "declared",
+        wrapperFloor: "inherit",
+      },
+    ]);
+  });
+
+  it("leaves an undeclared wrapper ordinary", async () => {
+    const program = await BashProgram.parse("rtk git push", normalizer);
+    expect(program.commands()).toEqual([{ text: "rtk git push" }]);
+  });
+
+  it("floors a declared wrapper that does not inherit", async () => {
+    const program = await BashProgram.parse("rtk git push", normalizer, {
+      wrappers: { rtk: {} },
+    });
+    expect(program.commands()).toEqual([
+      {
+        text: "rtk git push",
+        wrapperKind: "indirection",
+        executedUnit: "git push",
+      },
+    ]);
+  });
+
+  it("applies a built-in floor declaration without changing its arity", async () => {
+    const program = await BashProgram.parse(
+      "xargs -I{} rm {}",
+      normalizer,
+      { wrappers: { xargs: { floor: "inherit" } } },
+    );
+    expect(program.commands()).toEqual([
+      {
+        text: "xargs -I{} rm {}",
+        wrapperKind: "indirection",
+        executedUnit: "rm {}",
+        floorExemption: "declared",
+        wrapperFloor: "inherit",
+      },
+    ]);
+  });
+});

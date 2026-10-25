@@ -197,6 +197,28 @@ When both clauses hold, the core-reader reason is the one recorded.
 
 Measured over the local review log from 2026-07: 298 of 1027 prompts were floored, and 73 more are relieved by this clause alone, beside the 86 the core-reader clause relieves (`scripts/measure-wrapper-transparency.mjs`).
 
+### Amendment, 2026-10-20 — a declared wrapper inherits on the operator's acceptance
+
+The two clauses above are package-audited and deliberately closed to configuration.
+They answer "does the wrapper hide anything that matters?" with a proof or with the wrapper's own nature.
+A third answer exists that no audit can supply: the operator knows the wrapper, and accepts what it hides.
+
+**A wrapper declared `floor: "inherit"` in `bashWrappers` resolves by the command it runs** (issue #3).
+The clause is operator-keyed, not wrapper-keyed: unlike the audited two, it is available for any command name, including `xargs`, `find -exec`, and `sudo`.
+
+Four guards keep the inherited verdict naming the command that really runs, and one is a precedence rule rather than a parse condition:
+
+- A rule that **names** the wrapper (any pattern but `*`) decides first, in any state.
+  The universal fallback does not mask the inner verdict, which is the gap `timeout 1200 uv run pytest` exposed under `"*": "ask"`.
+- The peel must reach a literal ordinary command; an inline-shell payload (`rtk sh -c '…'`) and a head that is not a literal command name keep the floor.
+- A built-in wrapper may be declared, but only its `floor`: `kind`, `execFlags`, `valueTakingOptions`, and `leadingOperand` describe a wrapper the package does not know.
+  Re-declaring a built-in's arity would reintroduce the misplaced-subcommand class #1042 and #1057 produced.
+- A more specific audited reason is recorded first: `xargs grep foo` under `xargs: {floor: "inherit"}` still answers `core-reader`.
+
+The clause carries no redirect refusal, for the execution-modifier clause's reason: it classifies nothing and inherits a verdict, and the destination is projected onto the path surfaces whatever the floor decides.
+It does not close ADR 0009's residual for an argument-feed wrapper — `xargs rm` still runs on operands no surface ever saw, because the operands arrive on stdin.
+That residual is exactly what the operator accepts by writing the declaration; the review log records `floorExemption: "declared"` so an allow the floor once prompted for stays auditable to that acceptance rather than to a proof.
+
 ## Context
 
 ### The reported gap

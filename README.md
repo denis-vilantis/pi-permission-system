@@ -18,6 +18,10 @@
 > - `sessionApprovalScope`: widen the pattern a "for this session" path grant
 >   records — `"parent-dir"` (default), `"repo-root"` (the nearest `.git` ancestor),
 >   or a number of directories to rise above the accessed directory.
+> - `bashWrappers`: declare a command wrapper the package does not know (`rtk`) and/or
+>   make a wrapper decide by the command it runs instead of its own text
+>   (`{ "rtk": { "floor": "inherit" } }`). Only `floor` is honored for a built-in
+>   wrapper; its option arity stays package-audited.
 >
 > Everything else is upstream at v40.0.0. Sync by cherry-picking upstream package commits.
 

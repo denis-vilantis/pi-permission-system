@@ -38,19 +38,19 @@ export interface ToolPathAccess {
 }
 
 /**
- * Derive the value used for session-approval pattern suggestions.
+ * Derive the value used for session-approval pattern suggestions on a gate that
+ * is not bash.
  *
- * Bash → command string; MCP → qualified target; everything else → catch-all
- * wildcard. A path-bearing tool that resolved a path never reaches here — its
- * suggestion comes from the already-derived {@link ToolPathAccess} patterns.
+ * MCP → qualified target; everything else → catch-all wildcard. Bash never
+ * reaches here ({@link bashSessionOption} owns it), and a path-bearing tool
+ * that resolved a path never does either — its suggestion comes from the
+ * already-derived {@link ToolPathAccess} patterns.
  */
 function deriveSuggestionValue(
   toolName: string,
   check: PermissionCheckResult,
 ): string {
   switch (classifyToolKind(toolName)) {
-    case "bash":
-      return check.command ?? "";
     case "mcp":
       return check.target ?? "mcp";
     default:
@@ -97,17 +97,114 @@ function pathSessionOption(
   };
 }
 
+/** Wrap a suggestion as the session option the descriptor carries. */
+function fromSuggestion(suggestion: SessionApprovalSuggestion): SessionOption {
+  return {
+    approval: SessionApproval.single(suggestion.surface, suggestion.pattern),
+    label: suggestion.label,
+  };
+}
+
+/**
+ * The units of a bash ask that still need answering, deduped in chain order.
+ *
+ * `askingUnits` is the chain-aware answer (#1030) and is set on every asking
+ * chain winner; the fallback covers a check built without it.
+ */
+function askingBashUnits(
+  check: PermissionCheckResult,
+): readonly AskingBashUnit[] {
+  const listed = check.askingUnits ?? [];
+  if (listed.length > 0) {
+    const seen = new Set<string>();
+    return listed.filter((unit) => {
+      if (seen.has(unit.command)) return false;
+      seen.add(unit.command);
+      return true;
+    });
+  }
+  const command = check.command ?? "";
+  return command.trim() === "" ? [] : [{ command, floor: check.floor }];
+}
+
+/**
+ * The "for this session" option for a bash ask, or `undefined` when there is
+ * no command to name.
+ *
+ * A floor or an inherited verdict means the wrapper is not the reviewed
+ * subject: its arguments are the command that runs. The arity wildcard
+ * (`xargs *`, `timeout *`) therefore grants every future call of the wrapper,
+ * while answering neither the floor nor the inner rule on replay.
+ *
+ * - An inherited unit (#803, #963, declared `floor: "inherit"`) offers the
+ *   rule on the command that decided it ({@link PermissionCheckResult.decidedUnit}),
+ *   which is the text the inner resolution consults on the next call.
+ * - A plain floor, any wrapper ask whose own text decided it (a catch-all ask,
+ *   or a rule naming the wrapper), or an inherited verdict whose deciding
+ *   command is not on the wire, offers the **exact** asking unit text — one
+ *   grant per unit of a chain — because no wildcard can name an argument list
+ *   the reviewer never saw.
+ */
+function bashSessionOption(
+  check: PermissionCheckResult,
+): SessionOption | undefined {
+  const units = askingBashUnits(check);
+  if (units.length === 0) return undefined;
+
+  if (check.floorExemption !== undefined) {
+    const decided = check.decidedUnit?.trim() ?? "";
+    if (decided !== "") {
+      return fromSuggestion(suggestSessionPattern("bash", decided));
+    }
+  }
+
+  const wrapperSubject =
+    check.floor !== undefined ||
+    check.floorExemption !== undefined ||
+    check.executedUnit !== undefined ||
+    units.some((unit) => unit.floor !== undefined);
+  if (wrapperSubject) return exactUnitOption(units);
+
+  return fromSuggestion(suggestSessionPattern("bash", units[0].command));
+}
+
+/**
+ * One exact grant per asking unit, sharing one label.
+ *
+ * `suggestPathSessionPattern` is reused for its label join — the same
+ * `"a", "b"` rendering a multi-pattern path grant gets — because the label
+ * must name every stored pattern, not a count.
+ */
+function exactUnitOption(
+  units: readonly AskingBashUnit[],
+): SessionOption | undefined {
+  const patterns = [
+    ...new Set(
+      units
+        .map((unit) => unit.command.trim())
+        .filter((command) => command !== ""),
+    ),
+  ];
+  if (patterns.length === 0) return undefined;
+  if (patterns.length === 1) {
+    return fromSuggestion(suggestExactSessionPattern("bash", patterns[0]));
+  }
+  return {
+    approval: SessionApproval.forPatterns("bash", patterns),
+    label: suggestPathSessionPattern("bash", patterns).label,
+  };
+}
+
 /** The session option for a gate whose value is not a path. */
 function valueSessionOption(
   toolName: string,
   gateSurface: string,
   check: PermissionCheckResult,
-): SessionOption {
-  const suggestion = suggestValueSessionPattern(toolName, gateSurface, check);
-  return {
-    approval: SessionApproval.single(suggestion.surface, suggestion.pattern),
-    label: suggestion.label,
-  };
+): SessionOption | undefined {
+  if (gateSurface === "bash") return bashSessionOption(check);
+  return fromSuggestion(
+    suggestValueSessionPattern(toolName, gateSurface, check),
+  );
 }
 
 /**
@@ -187,13 +284,15 @@ export function describeToolGate(
     surface: gateSurface,
     input: tcc.input,
     payload,
-    sessionApproval: sessionOption.approval,
+    sessionApproval: sessionOption?.approval,
     promptDetails: {
       source: "tool_call",
       agentName: tcc.agentName,
       toolCallId: tcc.toolCallId,
       toolName: tcc.toolName,
-      sessionLabel: sessionOption.label,
+      ...(sessionOption === undefined
+        ? {}
+        : { sessionLabel: sessionOption.label }),
       accessIntent,
       ...permissionLogContext,
     },

@@ -11,6 +11,8 @@ import {
   floorExemptionOf,
   inlineShellPayloadIndex,
   type WrapperKind,
+  type WrapperVocabulary,
+  wrapperInheritsFloor,
 } from "./wrapper-analysis";
 
 export type { WrapperKind } from "./wrapper-analysis";
@@ -53,6 +55,12 @@ export interface BashCommand {
    * and an established {@link executedUnit}.
    */
   readonly floorExemption?: FloorExemption;
+  /**
+   * Set when config declared this wrapper `floor: "inherit"`, so the gate lets
+   * the subcommand's own rule decide even when the wrapper matched only the
+   * universal fallback. Absent for a wrapper whose floor is the built-in one.
+   */
+  readonly wrapperFloor?: "inherit";
   /**
    * Set when this unit was emitted from, or beneath, a statement holding a
    * region tree-sitter could not resolve. Its decision is floored to at least
@@ -141,12 +149,18 @@ interface UnitScope {
    * salvaged region, whose nodes are not the primary tree's.
    */
   readonly speller?: ArgumentSpeller;
+  /**
+   * The config-declared wrapper vocabulary, relayed unchanged so every unit of
+   * the program is classified and exempted by the same declarations.
+   */
+  readonly wrappers?: WrapperVocabulary;
 }
 
 /** A top-level command in the current shell, writing no file, fully parsed. */
 function topLevelScope(
   words: WordReader,
   speller: ArgumentSpeller | undefined,
+  wrappers?: WrapperVocabulary,
 ): UnitScope {
   const scope: UnitScope = {
     writesViaRedirect: false,
@@ -154,7 +168,8 @@ function topLevelScope(
     salvaged: false,
     words,
   };
-  return speller === undefined ? scope : { ...scope, speller };
+  const relayed = wrappers === undefined ? scope : { ...scope, wrappers };
+  return speller === undefined ? relayed : { ...relayed, speller };
 }
 
 /**
@@ -166,13 +181,17 @@ function topLevelScope(
  * {@link collectHostedCommands} resets it: a redirect established outside the
  * region is the enclosing statement's, not the region's.
  */
-function salvagedScope(words: WordReader): UnitScope {
-  return {
+function salvagedScope(
+  words: WordReader,
+  wrappers?: WrapperVocabulary,
+): UnitScope {
+  const scope: UnitScope = {
     writesViaRedirect: false,
     parseUnresolved: true,
     salvaged: true,
     words,
   };
+  return wrappers === undefined ? scope : { ...scope, wrappers };
 }
 
 // ── Node-type vocabulary ─────────────────────────────────────────────────────
@@ -294,9 +313,10 @@ export function collectCommands(
   node: TSNode,
   words: WordReader,
   speller?: ArgumentSpeller,
+  wrappers?: WrapperVocabulary,
 ): BashCommand[] {
   const out: BashCommand[] = [];
-  collectCommandsInto(node, topLevelScope(words, speller), out);
+  collectCommandsInto(node, topLevelScope(words, speller, wrappers), out);
   return out;
 }
 
@@ -313,9 +333,10 @@ export function collectCommands(
 export function collectSalvagedCommands(
   node: TSNode,
   words: WordReader,
+  wrappers?: WrapperVocabulary,
 ): BashCommand[] {
   const out: BashCommand[] = [];
-  collectCommandsInto(node, salvagedScope(words), out);
+  collectCommandsInto(node, salvagedScope(words, wrappers), out);
   return out;
 }
 
@@ -453,6 +474,7 @@ interface UnitFacts {
   readonly wrapperKind?: WrapperKind;
   readonly executedUnit?: string;
   readonly floorExemption?: FloorExemption;
+  readonly wrapperFloor?: "inherit";
   readonly spellings?: readonly string[];
 }
 
@@ -461,7 +483,8 @@ function makeUnit(
   scope: UnitScope,
   facts: UnitFacts = {},
 ): BashCommand {
-  const { wrapperKind, executedUnit, floorExemption, spellings } = facts;
+  const { wrapperKind, executedUnit, floorExemption, wrapperFloor, spellings } =
+    facts;
   const scoped: BashCommand = scope.context
     ? { text, context: scope.context }
     : { text };
@@ -470,9 +493,11 @@ function makeUnit(
     executedUnit === undefined ? flagged : { ...flagged, executedUnit };
   const exempted =
     floorExemption === undefined ? named : { ...named, floorExemption };
+  const inheriting =
+    wrapperFloor === undefined ? exempted : { ...exempted, wrapperFloor };
   const marked: BashCommand = scope.parseUnresolved
-    ? { ...exempted, parseUnresolved: true }
-    : exempted;
+    ? { ...inheriting, parseUnresolved: true }
+    : inheriting;
   const salvaged: BashCommand = scope.salvaged
     ? { ...marked, salvaged: true }
     : marked;
@@ -490,14 +515,24 @@ function makeUnit(
  */
 function makeCommandUnit(node: TSNode, scope: UnitScope): BashCommand {
   const { text, words, argumentSpelling } = readCommandUnit(node, scope);
+  const wrapperKind = classifyWrapperWords(words, scope.wrappers);
   return makeUnit(text, scope, {
     spellings: distinctSpellings(text, [
       scope.words.spellHomeAtStart(text),
       argumentSpelling,
     ]),
-    wrapperKind: classifyWrapperWords(words),
-    executedUnit: executedUnitOf(text, words) ?? undefined,
-    floorExemption: floorExemptionOf(words, redirectedScope(node, scope)),
+    wrapperKind,
+    executedUnit: executedUnitOf(text, words, scope.wrappers) ?? undefined,
+    floorExemption: floorExemptionOf(
+      words,
+      redirectedScope(node, scope),
+      scope.wrappers,
+    ),
+    wrapperFloor:
+      wrapperKind === "indirection" &&
+      wrapperInheritsFloor(words, scope.wrappers)
+        ? "inherit"
+        : undefined,
   });
 }
 

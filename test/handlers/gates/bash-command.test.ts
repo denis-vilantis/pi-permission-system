@@ -1136,6 +1136,190 @@ describe("resolveBashCommandCheck: the units a chain leaves asking", () => {
   });
 });
 
+describe("resolveBashCommandCheck: a wrapper declared floor: inherit", () => {
+  const declared = (overrides: Partial<BashCommand> = {}): BashCommand => ({
+    text: "rtk git push",
+    wrapperKind: "indirection",
+    executedUnit: "git push",
+    floorExemption: "declared",
+    wrapperFloor: "inherit",
+    ...overrides,
+  });
+
+  it("lets the subcommand decide when the wrapper matched only the universal fallback", () => {
+    const resolver = makeResolver();
+    resolver.resolve.mockImplementation((intent) => {
+      const command = bashCommandOf(intent) ?? "";
+      return command === "rtk git push"
+        ? bashResult("ask", command, "*")
+        : bashResult("allow", command, "git push *");
+    });
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      [declared()],
+      undefined,
+      resolver,
+    );
+
+    expect(result.state).toBe("allow");
+    // The unit is still what runs: the prompt and any grant name it whole.
+    expect(result.command).toBe("rtk git push");
+    expect(result.floorExemption).toBe("declared");
+    expect(result.matchedPattern).toBe("git push *");
+    // The text a session grant must record: the command whose rule decided.
+    expect(result.decidedUnit).toBe("git push");
+  });
+
+  it("keeps a rule that names the wrapper", () => {
+    const resolver = makeResolver(bashResult("ask", "rtk git push", "rtk *"));
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      [declared()],
+      undefined,
+      resolver,
+    );
+
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("rtk *");
+    // The wrapper's own rule decided; the subcommand was never resolved.
+    expect(resolver.resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a deny the subcommand earns", () => {
+    const resolver = makeResolver();
+    resolver.resolve.mockImplementation((intent) => {
+      const command = bashCommandOf(intent) ?? "";
+      return command === "git push"
+        ? bashResult("deny", command, "git push *")
+        : bashResult("ask", command, "*");
+    });
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      [declared()],
+      undefined,
+      resolver,
+    );
+
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("git push *");
+  });
+
+  it("does not inherit without the declaration", () => {
+    const resolver = makeResolver(bashResult("ask", "rtk git push", "*"));
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      [declared({ wrapperFloor: undefined })],
+      undefined,
+      resolver,
+    );
+
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("*");
+    expect(resolver.resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not read the subcommand when no exemption was established", () => {
+    const resolver = makeResolver(bashResult("ask", "rtk git push", "*"));
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      [declared({ floorExemption: undefined })],
+      undefined,
+      resolver,
+    );
+
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("*");
+    expect(resolver.resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("decides by the subcommand end to end under a catch-all ask", () => {
+    const units = BashProgram.parseSync("rtk git push", normalizer, {
+      wrappers: { rtk: { floor: "inherit" } },
+    });
+    if (units === null) throw new Error("parser not warm");
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      units.commands(),
+      undefined,
+      resolverOver({ "*": "ask", "git push *": "allow" }),
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.command).toBe("rtk git push");
+    expect(result.floorExemption).toBe("declared");
+    expect(result.matchedPattern).toBe("git push *");
+  });
+
+  it("keeps a wrapper-naming rule end to end", () => {
+    const units = BashProgram.parseSync("rtk git push", normalizer, {
+      wrappers: { rtk: { floor: "inherit" } },
+    });
+    if (units === null) throw new Error("parser not warm");
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      units.commands(),
+      undefined,
+      resolverOver({ "*": "allow", "rtk *": "ask" }),
+    );
+
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("rtk *");
+  });
+});
+
+describe("resolveBashCommandCheck: the session grant a wrapper ask offers", () => {
+  it("keeps the inner source when the inner command was session-allowed", () => {
+    const program = BashProgram.parseSync("rtk git push", normalizer, {
+      wrappers: { rtk: { floor: "inherit" } },
+    });
+    if (program === null) throw new Error("parser not warm");
+
+    const result = resolveBashCommandCheck(
+      "rtk git push",
+      program.commands(),
+      undefined,
+      resolverOver({ "*": "ask" }, [sessionRule("bash", "git push *")]),
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.source).toBe("session");
+    expect(result.decidedUnit).toBe("git push");
+  });
+
+  it("keeps the session source for an exact floored grant", () => {
+    const result = decide(
+      { "*": "allow", "xargs *": "ask" },
+      "xargs rm -rf build",
+      [sessionRule("bash", "xargs rm -rf build")],
+    );
+
+    expect(result.source).toBe("session");
+    expect(result.state).toBe("ask");
+    expect(result.floor).toBe("<indirection-bash-wrapper>");
+    // The floor clamps the state; it never renames the subject.
+    expect(result.decidedUnit).toBeUndefined();
+  });
+
+  it("keeps the inner source for a modifier ask under an explicit wrapper allow", () => {
+    const result = decide(
+      { "*": "ask", "timeout *": "allow", "uv run pytest *": "ask" },
+      "timeout 60 uv run pytest",
+      [sessionRule("bash", "uv run pytest*")],
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.source).toBe("session");
+    expect(result.decidedUnit).toBe("uv run pytest");
+  });
+});
+
 function resolverOver(
   bash: Record<string, PermissionState>,
   sessionGrants: Ruleset = [],

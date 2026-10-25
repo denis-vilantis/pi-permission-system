@@ -4,7 +4,10 @@ import {
   resolveShellInvocation,
   type ShellInvocation,
 } from "#src/access-intent/tool-kind";
-import type { ShellToolsConfig } from "#src/config/config-schema";
+import type {
+  BashWrappersConfig,
+  ShellToolsConfig,
+} from "#src/config/config-schema";
 import type { SkillPromptEntry } from "#src/exposure/skill-prompt-sanitizer";
 import type { PathNormalizer } from "#src/path/path-normalizer";
 import type { InfrastructureReadScope } from "#src/path/pi-infrastructure-read";
@@ -52,6 +55,13 @@ export interface ToolCallGateInputs {
    * tool is gated through the bash stack at parity with native `bash` (#574).
    */
   getShellToolAliases(): ShellToolsConfig | undefined;
+  /**
+   * The configured command wrappers (`bashWrappers`), or `undefined` when none
+   * are set. Relayed into the single `BashProgram.parse` so the wrapper
+   * vocabulary and floor declarations reach every bash gate and the advisory
+   * query alike.
+   */
+  getBashWrappers(): BashWrappersConfig | undefined;
 }
 
 /**
@@ -91,6 +101,7 @@ export class ToolCallGatePipeline {
     const bashProgram = shell?.command
       ? await BashProgram.parse(shell.command, normalizer, {
           workdir: shell.workdir,
+          wrappers: this.inputs.getBashWrappers(),
         })
       : null;
 

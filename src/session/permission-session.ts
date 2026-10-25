@@ -1,7 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AuthorizerSelectionLifecycle } from "#src/authority/authorizer-selection";
 import type { ForwardingController } from "#src/authority/forwarding-manager";
-import type { ShellToolsConfig } from "#src/config/config-schema";
+import type {
+  BashWrappersConfig,
+  ShellToolsConfig,
+} from "#src/config/config-schema";
 import type { SessionConfigStore } from "#src/config/config-store";
 import type { PermissionSystemExtensionConfig } from "#src/config/extension-config";
 import type { ExtensionPaths } from "#src/config/extension-paths";
@@ -273,6 +276,16 @@ export class PermissionSession implements ToolCallGateInputs {
    */
   getShellToolAliases(): ShellToolsConfig | undefined {
     return this.config.shellTools;
+  }
+
+  /**
+   * The configured command wrappers (`bashWrappers`), keyed by command
+   * basename. `undefined` when none are configured. Relayed into the gate
+   * pipeline's single bash parse so declared vocabulary and floors reach every
+   * bash surface.
+   */
+  getBashWrappers(): BashWrappersConfig | undefined {
+    return this.config.bashWrappers;
   }
 
   // ── Path normalization ────────────────────────────────────────────────

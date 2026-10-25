@@ -361,8 +361,107 @@ const shellToolsSchema = z
     ],
   });
 
+const bashWrapperSchema = z
+  .strictObject({
+    floor: z
+      .union([z.literal("ask"), z.literal("inherit")])
+      .optional()
+      .meta({
+        description:
+          "How this wrapper's own verdict relates to the command it runs: 'ask' floors an allow (the built-in behavior), 'inherit' decides the unit by the subcommand's own bash rules.",
+        markdownDescription:
+          "How this wrapper's own verdict relates to the command it runs.\n\n- `\"ask\"` (default) is the built-in floor: an `allow` on the wrapper text is clamped up to `ask` unless an audited transparency clause applies.\n- `\"inherit\"` decides the unit by the **subcommand's** own `bash` rules, including when the wrapper matched only the universal fallback (`\"*\": \"ask\"`). A rule that names the wrapper (anything but `*`) still decides first, so `\"sudo *\": \"deny\"` is never weakened.\n\nInheriting accepts what the wrapper hides: `xargs`, `find -exec`, and `parallel` feed operands the path surfaces never see, and `sudo`/`doas` add privilege this package does not model. The review log records `floorExemption: \"declared\"` on every unit this lets through.",
+        default: "ask",
+      }),
+    kind: z
+      .union([z.literal("prefix"), z.literal("exec")])
+      .optional()
+      .meta({
+        description:
+          "'prefix' runs the command that follows the wrapper; 'exec' runs a per-result command after one of execFlags. Defaults to 'prefix'.",
+        default: "prefix",
+      }),
+    execFlags: z.array(z.string().min(1)).optional().meta({
+      description:
+        "For kind 'exec', the flags that begin the subcommand (e.g. ['-exec', '-ok']). Required for a config-declared exec wrapper.",
+      markdownDescription:
+        "For `kind: \"exec\"`, the flags that begin the subcommand — `['-exec', '-execdir']` for a `find`-like tool. Required: an exec wrapper with no flags would floor a bare call for no reason.",
+    }),
+    valueTakingOptions: z.array(z.string().min(1)).optional().meta({
+      description:
+        "For kind 'prefix', the wrapper options that consume the next word, so a value is not mistaken for the subcommand (e.g. ['-u', '--user']).",
+      markdownDescription:
+        "For `kind: \"prefix\"`, the wrapper options that consume the next word, so an option's value is not mistaken for the subcommand — `-u` in `sudo -u www-data rm x`. A missing entry misplaces where the subcommand starts, which is a bypass, so declare only options you are sure of.",
+    }),
+    leadingOperand: z.boolean().optional().meta({
+      description:
+        "For kind 'prefix', the first bare word is an operand (a duration, a lock file) rather than the command.",
+      default: false,
+    }),
+  })
+  .meta({
+    description:
+      "One config-declared command wrapper: its floor, and — for a command the package does not know — how to find the subcommand it runs.",
+  });
+
+const bashWrappersSchema = z
+  .record(z.string().min(1), bashWrapperSchema)
+  .superRefine(rejectUnusableWrapperDeclarations)
+  .meta({
+    description:
+      "Config-declared command wrappers, keyed by command basename: extend the wrapper vocabulary and/or make a wrapper decide by the command it runs.",
+    markdownDescription:
+      'Config-declared command wrappers, keyed by command **basename** (`rtk`, `xargs`, `sudo`), consulted wherever the built-in `INDIRECTION_WRAPPER_NAMES` table is.\n\nAn entry does one or both of:\n\n- **Extend the vocabulary.** Name a wrapper the package does not know, so its `allow` is floored to `ask` instead of riding a permissive rule ungated. An unknown wrapper is *weaker* than a known one today: bash patterns are anchored, so `git push *: deny` never matches `rtk git push`.\n- **Change the floor.** `floor: "inherit"` decides the unit by the subcommand\'s own rules, like the built-in `time`/`timeout` transparency.\n\n```json\n"bashWrappers": {\n  "rtk":   { "floor": "inherit" },\n  "xargs": { "floor": "inherit" },\n  "mytool": { "kind": "prefix", "floor": "inherit", "valueTakingOptions": ["-o"] },\n  "myfind": { "kind": "exec", "execFlags": ["-run"], "floor": "inherit" }\n}\n```\n\nOnly `floor` is honored for a built-in name: its option arity is package-audited, because a wrong table silently misplaces the subcommand start (`sudo -e`, `time --out`).\n\n**Merge order:** shallow-merge by command name across global → project. A project entry replaces one name\'s declaration, never clears the rest.',
+  });
+
 /**
- * The on-disk config file shape.
+ * Reject declarations whose shape cannot be honored.
+ *
+ * `exec` and `prefix` fields cannot be mixed: `execFlags` names the
+ * subcommand boundary for an exec wrapper, while `valueTakingOptions` and
+ * `leadingOperand` describe a prefix one. An `exec` wrapper without a flag
+ * runs no subcommand per call and would floor a bare search for nothing.
+ *
+ * Whether a declaration re-states a built-in wrapper's option arity is a
+ * warning, not a rejection (see `detectUnusableWrapperDeclarations` in the
+ * loader): the arity is ignored for a built-in name, so the mistake buys more
+ * prompting, not less, and the rest of the config should not fail closed.
+ */
+function rejectUnusableWrapperDeclarations(
+  record: Record<string, z.infer<typeof bashWrapperSchema>>,
+  ctx: z.core.$RefinementCtx,
+): void {
+  for (const [name, declaration] of Object.entries(record)) {
+    if (declaration.kind === "exec") {
+      if (declaration.execFlags === undefined || declaration.execFlags.length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: [name, "execFlags"],
+          message: "An 'exec' wrapper needs at least one exec flag.",
+        });
+      }
+      if (
+        declaration.valueTakingOptions !== undefined ||
+        declaration.leadingOperand !== undefined
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: [name],
+          message:
+            "'valueTakingOptions' and 'leadingOperand' describe a 'prefix' wrapper, not an 'exec' one.",
+        });
+      }
+    } else if (declaration.execFlags !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: [name, "execFlags"],
+        message: "'execFlags' requires 'kind: \"exec\"'.",
+      });
+    }
+  }
+}
+
+/** The on-disk config file shape.
  *
  * Every field is optional so partial global/project configs merge before the
  * runtime defaults are applied downstream (`normalizePermissionSystemConfig`).
@@ -486,6 +585,7 @@ export const unifiedConfigSchema = z
     }),
     permission: permissionSchema.optional(),
     shellTools: shellToolsSchema.optional(),
+    bashWrappers: bashWrappersSchema.optional(),
   })
   .meta({
     title: "PI Permission System Configuration",
@@ -509,6 +609,9 @@ export type FlatPermissionConfig = z.infer<typeof permissionSchema>;
 
 /** The `shellTools` map: tool name → shell-alias argument mapping. */
 export type ShellToolsConfig = z.infer<typeof shellToolsSchema>;
+
+/** The `bashWrappers` map: command basename → wrapper declaration. */
+export type BashWrappersConfig = z.infer<typeof bashWrappersSchema>;
 
 /** The raw config file shape after validation (all fields optional). */
 export type UnifiedPermissionConfig = z.infer<typeof unifiedConfigSchema>;

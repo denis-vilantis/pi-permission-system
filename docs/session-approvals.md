@@ -97,6 +97,26 @@ The arity table covers common CLI tools including git, npm/pnpm/yarn/bun, docker
 To add an entry, open `src/access-intent/bash/bash-arity.ts` and add a key/arity pair to the `ARITY` object.
 Put the most specific multi-word prefix first (e.g. `"npm run": 3`) before the shorter fallback (`"npm": 2`).
 
+### Wrappers, floors, and inherited verdicts
+
+Arity describes a command's own subcommand, so it is **never** applied to a wrapper unit.
+A wrapper's arguments are the command that runs, not a subcommand a wildcard can summarise: offering `xargs *` or `timeout *` would approve every future call of the wrapper, and it would answer neither the floor nor the inner rule when the same command arrives again.
+
+What the session option offers instead:
+
+| Ask                                                   | Offered pattern                                                                              |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Inherited verdict (`floorExemption` set)               | Arity of the command that decided it — `timeout 60 uv run pytest` offers `uv run pytest*`      |
+| Plain floor (`<indirection-bash-wrapper>`, `<opaque-bash-wrapper>`, an unparsed subtree), or any wrapper ask its own text decided | The exact command line — `xargs rm -rf build` offers `xargs rm -rf build`                      |
+| A chain with more than one asking unit                 | One exact grant per asking unit                                                              |
+| Any other bash ask                                     | The arity pattern above, unchanged                                                           |
+
+The inherited row records a rule on the **deciding text** (`decidedUnit`), which is exactly what the wrapper's inner resolution consults on the next call.
+The plain-floor row records the exact line, because a wildcard cannot name an argument list the reviewer never saw; durable breadth for a wrapper belongs in `permission.bash` rules or in [`bashWrappers`](configuration.md#declared-wrappers--bashwrappers), not in a session grant.
+A forwarded ask whose deciding command is not on the wire offers its exact unit text instead — never a wrapper wildcard.
+A wrapper whose own text raised the ask (a catch-all `"*": "ask"`, or an explicit `"timeout *": "ask"`) offers its exact line too; that grant is honest but can be ineffective for an execution modifier, because the modifier exemption is consulted only when the wrapper itself resolves to `allow`.
+Durable relief for that case is a `permission.bash` rule on the inner command together with a wrapper allow, not a session grant.
+
 ## Review Log Entries
 
 The review log records session approval decisions:

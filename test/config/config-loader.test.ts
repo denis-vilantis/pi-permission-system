@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   detectDeprecatedPreviewCaps,
   detectUnusableDialogKeys,
+  detectUnusableWrapperDeclarations,
   loadAndMergeConfigs,
   loadUnifiedConfig,
   mergeUnifiedConfigs,
@@ -778,6 +779,56 @@ describe("mergeUnifiedConfigs", () => {
   it("shellTools is absent when both base and override omit it", () => {
     const merged = mergeUnifiedConfigs({ debugLog: true }, { yoloMode: false });
     expect(merged).not.toHaveProperty("shellTools");
+  });
+
+  it("shallow-merges bashWrappers by command name", () => {
+    const merged = mergeUnifiedConfigs(
+      { bashWrappers: { rtk: { floor: "inherit" } } },
+      { bashWrappers: { xargs: { floor: "inherit" } } },
+    );
+    expect(merged.bashWrappers).toEqual({
+      rtk: { floor: "inherit" },
+      xargs: { floor: "inherit" },
+    });
+  });
+
+  it("override bashWrappers replaces a colliding command's declaration whole", () => {
+    const merged = mergeUnifiedConfigs(
+      { bashWrappers: { mytool: { kind: "prefix", leadingOperand: true } } },
+      { bashWrappers: { mytool: { floor: "inherit" } } },
+    );
+    expect(merged.bashWrappers).toEqual({ mytool: { floor: "inherit" } });
+  });
+
+  it("bashWrappers is absent when both base and override omit it", () => {
+    const merged = mergeUnifiedConfigs({ debugLog: true }, { yoloMode: false });
+    expect(merged).not.toHaveProperty("bashWrappers");
+  });
+});
+
+describe("detectUnusableWrapperDeclarations", () => {
+  it("stays silent for a floor-only built-in declaration", () => {
+    expect(
+      detectUnusableWrapperDeclarations({ xargs: { floor: "inherit" } }),
+    ).toBeUndefined();
+  });
+
+  it("stays silent for a declared unknown wrapper", () => {
+    expect(
+      detectUnusableWrapperDeclarations({ rtk: { floor: "inherit" } }),
+    ).toBeUndefined();
+  });
+
+  it("warns when a built-in wrapper's arity is re-declared", () => {
+    const message = detectUnusableWrapperDeclarations({
+      xargs: { floor: "inherit", kind: "prefix" },
+    });
+    expect(message).toContain("xargs");
+    expect(message).toContain("Only 'floor' is honored");
+  });
+
+  it("ignores the declaration when none is configured", () => {
+    expect(detectUnusableWrapperDeclarations(undefined)).toBeUndefined();
   });
 });
 

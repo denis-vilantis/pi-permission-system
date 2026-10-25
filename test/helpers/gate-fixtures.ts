@@ -4,7 +4,10 @@
 import { vi } from "vitest";
 import type { AccessIntent } from "#src/access-intent/access-intent";
 import type { AskEscalator } from "#src/authority/authorizer-selection";
-import type { ShellToolsConfig } from "#src/config/config-schema";
+import type {
+  BashWrappersConfig,
+  ShellToolsConfig,
+} from "#src/config/config-schema";
 import type { SkillPromptEntry } from "#src/exposure/skill-prompt-sanitizer";
 import type { GateDescriptor } from "#src/handlers/gates/descriptor";
 import { GateRunner } from "#src/handlers/gates/runner";
@@ -291,6 +294,7 @@ export function makeGateInputs(
     getToolPreviewLimits?: () => ToolPreviewFormatterOptions;
     getPathNormalizer?: () => PathNormalizer;
     getShellToolAliases?: () => ShellToolsConfig | undefined;
+    getBashWrappers?: () => BashWrappersConfig | undefined;
   } = {},
 ): ToolCallGateInputs {
   return {
@@ -321,6 +325,9 @@ export function makeGateInputs(
     getShellToolAliases:
       overrides.getShellToolAliases ??
       vi.fn<() => ShellToolsConfig | undefined>(() => undefined),
+    getBashWrappers:
+      overrides.getBashWrappers ??
+      vi.fn<() => BashWrappersConfig | undefined>(() => undefined),
   };
 }
 

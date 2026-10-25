@@ -122,6 +122,7 @@ This clamp is deny-preserving and, like `yoloMode`, applied at composition; when
 | `toolInputPreviewMaxLength` | —        | **Deprecated and ignored.** Superseded by `promptMaxRows` / `promptFieldMaxWidth`. Still accepted so an existing config is not rejected, but the value no longer applies; setting it logs a warning.                                         |
 | `toolTextSummaryMaxLength`  | —        | **Deprecated and ignored.** Superseded by `promptMaxRows` / `promptFieldMaxWidth`. Still accepted so an existing config is not rejected, but the value no longer applies; setting it logs a warning.                                         |
 | `piInfrastructureReadPaths` | `[]`     | Extra directories to auto-allow for reads, bypassing the `external_directory` gate. Supports `~`/`$HOME`/`${HOME}` expansion and wildcard patterns (`*`, `?`).                                                                               |
+| `bashWrappers`              | —        | Config-declared command wrappers by command basename: extend the wrapper vocabulary (`rtk`) and/or make a wrapper decide by the command it runs (`floor: "inherit"`). See [Declared wrappers](#declared-wrappers--bashwrappers).             |
 | `authorizerChain`           | `[]`     | Ordered names of registered live-authority chain links to consult before the terminal authorizer (see [Authorizer chain](#authorizer-chain--case-by-case-decision-links)).                                                                   |
 
 Both logs write to `~/.pi/agent/extensions/pi-permission-system/logs/`.
@@ -323,6 +324,47 @@ To change a specific tool's mapping, set that tool's key at the project scope (t
 
 `shellTools` only ever *tightens* enforcement and is inert when the named tool is not registered in the current session.
 Opting a project out of a shell-aliasing extension is a package-disable concern, not a `shellTools` edit.
+
+### Declared wrappers — `bashWrappers`
+
+The [indirection-wrapper floor](#fail-closed-behavior) classifies wrappers from a hardcoded vocabulary in `wrapper-analysis.ts`.
+`bashWrappers` extends that vocabulary and lets a wrapper be decided by the command it runs, keyed by command **basename**:
+
+```jsonc
+{
+  "bashWrappers": {
+    "rtk":    { "floor": "inherit" },
+    "xargs":  { "floor": "inherit" },
+    "mytool": { "kind": "prefix", "floor": "inherit", "valueTakingOptions": ["-o"] },
+    "myfind": { "kind": "exec", "execFlags": ["-run"], "floor": "inherit" }
+  }
+}
+```
+
+| Field | Default | Meaning |
+| ----- | ------- | ------- |
+| `floor` | `"ask"` | `"ask"` is the built-in floor. `"inherit"` resolves the unit by the subcommand's own `bash` rules, including when the wrapper matched only the universal fallback (`"*": "ask"`). A rule that names the wrapper (`"sudo *"`) still decides first. |
+| `kind` | `"prefix"` | `"prefix"` runs the command that follows the wrapper; `"exec"` runs a per-result command after one of `execFlags`. |
+| `execFlags` | `[]` | `kind: "exec"`: the flags that begin the subcommand. Required for a declared exec wrapper. |
+| `valueTakingOptions` | `[]` | `kind: "prefix"`: options that consume the next word, so an option value is not mistaken for the subcommand (`sudo -u www-data rm x`). |
+| `leadingOperand` | `false` | `kind: "prefix"`: the first bare word is an operand (a duration, a lock file), not the command. |
+
+Declaring an unknown wrapper is a **tightening, not a loosening**: bash patterns are anchored, so without the declaration `git push *: deny` never matches `rtk git push`, and an `rtk *: allow` grants the wrapper's entire reach with no floor.
+Naming it puts `rtk` under the same floor `sudo` and `xargs` carry.
+
+`floor: "inherit"` accepts what the wrapper hides.
+`xargs`, `find -exec`, `parallel`, and their kin feed operands the path surfaces never see; `sudo`/`doas` add privilege this package does not model.
+Prefer a rule on the wrapper (`"sudo *": "ask"`) or a session approval unless you accept that trade.
+The review log records `floorExemption: "declared"` on every unit this lets through, beside the rule that decided.
+
+A wrapper's own subcommands are treated as subcommands like any other: with `"rtk": { "floor": "inherit" }`, `rtk gain` resolves by the rule for `gain`.
+
+Only `floor` is honored for a **built-in** wrapper (the [indirection list](#fail-closed-behavior), `find`/`fd` exec forms, the shells).
+Its option arity is audited in code, because a wrong table silently misplaces where the subcommand starts — the bypass class `sudo -e` and `time --out` already produced.
+A declaration that re-states a built-in's arity is ignored for the arity fields and reported as a config warning.
+
+Merge semantics: `bashWrappers` **shallow-merges by command name** across global → project, the same rule `shellTools` uses.
+A project entry replaces one wrapper's declaration whole and never drops a global one.
 
 ### Authorizer chain — case-by-case decision links
 
@@ -600,11 +642,13 @@ The bash gate fails closed: when in doubt it blocks or prompts, never silently a
 - An indirection wrapper — `sudo`, `env`, `xargs`, `time`, `nohup`, `timeout`, `nice`, `parallel`, `rust-parallel`, `rush`, `doas`, `setsid`, `stdbuf`, `watch`, `flock`, or `find`/`fd` carrying a per-result exec flag (`find` with `-exec`/`-execdir`/`-ok`/`-okdir`, `fd` with `-x`/`--exec`/`-X`/`--exec-batch`) — runs a following command that a rule on the wrapper text would otherwise never gate, so its decision is floored the same way (the synthetic `<indirection-bash-wrapper>` pattern in the review log).
   So `sudo aws s3 rm s3://bucket` prompts rather than riding an `aws *: allow`, while a bare `find . -name '*.py'` search (no exec flag) is unaffected.
   An `allow` is clamped to `ask`, and an explicit `deny` still denies.
-  The [two exceptions](#wrapper-transparency) are a wrapper running a pure-reader command, whose direction is provable however unknown its argument feed is, and a wrapper that only modifies how a command runs (`time`, `timeout`, `nice`, `stdbuf`, `setsid`), which is decided exactly as the command it runs.
+  The [exceptions](#wrapper-transparency) are a wrapper running a pure-reader command, whose direction is provable however unknown its argument feed is, a wrapper that only modifies how a command runs (`time`, `timeout`, `nice`, `stdbuf`, `setsid`), which is decided exactly as the command it runs, and a wrapper declared [`floor: "inherit"`](#declared-wrappers--bashwrappers) in `bashWrappers`.
 
 Every synthetic `ask` above — the two parse sentinels and both wrapper floors — is auto-approved under `yoloMode: true`, which is an explicit full-permissive opt-in rather than a rule that could ride through.
 An explicit `deny` still denies under yolo, and with yolo off the floors are unaffected.
 Approving one for the session works normally: the floors clamp the decision and leave the grant's provenance intact, so a command you have already approved does not prompt again.
+The session pattern a floor ask offers is the **exact command line**, never `<wrapper> *`: a wrapper's arguments are the command that runs, so a wildcard would approve calls the reviewer never saw.
+An inherited verdict (a [wrapper transparency](#wrapper-transparency) clause or a declared `floor: "inherit"`) offers the pattern of the command that decided it instead — see [Suggested Patterns](session-approvals.md#wrappers-floors-and-inherited-verdicts).
 
 A subagent's floored ask keeps its floor when it is forwarded to the parent session.
 The parent's `allow` rule does not answer it, so `sudo rm x` from a subagent prompts in the parent even under a parent `bash: *` allow.
@@ -1093,6 +1137,7 @@ Two more shapes withdraw the claim:
 The [indirection-wrapper floor](#fail-closed-behavior) exists because a wrapper hides the command that should be gated.
 Two kinds of wrapper unit have no reason to be floored: one running a [pure reader](#a-wrapper-running-a-pure-reader), and one that only [modifies how a command runs](#a-wrapper-that-only-modifies-execution).
 Each resolves by the inner command's own `bash` rules, and the review log records which reason applied as `floorExemption`.
+A third reason, [`"declared"`](#a-wrapper-declared-floor-inherit), is the operator's opt-in.
 
 ##### A wrapper running a pure reader
 
@@ -1146,11 +1191,30 @@ So under `bash: {"*": "allow", "git push *": "deny"}`, `time pnpm run lint >/tmp
 No redirect refusal applies here: the redirect destination goes through `path` and `external_directory` as it does for the bare command, and a destination the parse cannot resolve (`> $OUT`) is unprojected for both forms alike.
 When a unit qualifies for both exemptions (`time grep foo`), the review log records `core-reader`.
 
+##### A wrapper declared `floor: "inherit"`
+
+[`bashWrappers`](#declared-wrappers--bashwrappers) is the only way configuration reaches this decision.
+A wrapper declared `"floor": "inherit"` resolves by the command it runs even when its own text matched only the universal fallback, so `bash: {"*": "ask", "uv run pytest *": "allow"}` allows `timeout 1200 uv run pytest`.
+
+Precedence and guards:
+
+1. A rule that **names** the wrapper (any pattern but `*`) decides first, whatever its state.
+   `"sudo *": "deny"` and `"xargs *": "ask"` are never weakened.
+2. The subcommand's rule is read only when the peel reached a literal ordinary command.
+   An inline-shell payload (`rtk sh -c '…'`) and a head that is not a literal command name keep the floor.
+3. A more specific audited reason wins: `xargs grep foo` under `xargs: {floor: "inherit"}` still records `core-reader`.
+4. Inheriting is not a proof.
+   `xargs`, `find -exec`, and `parallel` hide operands from every surface, and `sudo` adds privilege; the operator accepts that by writing the declaration.
+
+The review log records `floorExemption: "declared"`.
+The prompt still names the whole wrapper line, because that is what runs, but a "for this session" approval offered for the ask records a rule on the **command that decided** (`git push *`), not on the wrapper: a wrapper wildcard would answer neither the inner rule on replay nor what the reviewer saw.
+
 ##### Declarations and privilege
 
-Neither exemption is extended by configuration.
+Neither audited exemption is extended by configuration.
 A user `commandEffects` declaration participates in effect classification but does **not** lift the floor.
 The core's argument-independence is audited here; a claim about a wrapped command is not, and a wrong claim behind a wrapper fails open.
+The config path is the explicit [`floor: "inherit"`](#a-wrapper-declared-floor-inherit) declaration, whose guards are stated beside it.
 
 `sudo` and `doas` are ordinary wrappers to the pure-reader rule, and never execution modifiers.
 The path surfaces gate `sudo cat /etc/shadow` exactly as they gate `cat /etc/shadow`, so nothing about the *file set* changes — what `sudo` adds is that the operating system would have refused, which this extension has never modelled.

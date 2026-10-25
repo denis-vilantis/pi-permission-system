@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { normalize } from "node:path";
 import type { ZodError } from "zod";
+import { isBuiltinWrapperName } from "#src/access-intent/bash/wrapper-analysis";
 import { mergeFlatPermissions } from "#src/policy/permission-merge";
 import type { FlatPermissionConfig, PatternValue } from "#src/types";
 import { isDenyWithReason, isPermissionState } from "#src/types";
@@ -12,6 +13,7 @@ import {
   getProjectConfigPath,
 } from "./config-paths";
 import {
+  type BashWrappersConfig,
   type SessionApprovalScope,
   type ShellToolsConfig,
   type UnifiedPermissionConfig,
@@ -24,6 +26,7 @@ import { type DialogKeysConfig, resolveDialogKeys } from "./dialog-keys";
 // import path. All fields are optional so partial configs merge before
 // defaults are applied downstream.
 export type {
+  BashWrappersConfig,
   SessionApprovalScope,
   ShellToolsConfig,
   UnifiedPermissionConfig,
@@ -203,6 +206,7 @@ function formatConfigIssues(error: ZodError): string[] {
  * - Array fields (piInfrastructureReadPaths) replace the base when present in
  *   the override (override-wins, same as scalars).
  * - `permissionDialogKeys` replaces the base map whole, unlike `shellTools`.
+ * - `bashWrappers` shallow-merges by command name, like `shellTools`.
  * - `promptNotifications` replaces the base list whole, like the arrays.
  */
 // Scalar knobs merged by override-replaces-base; keep in sync with
@@ -288,6 +292,19 @@ export function mergeUnifiedConfigs(
     merged.shellTools = baseShell;
   } else if (overrideShell) {
     merged.shellTools = overrideShell;
+  }
+
+  // bashWrappers: shallow-merge by command name for the same reason — a
+  // project entry overrides one wrapper's declaration without dropping a
+  // global floor on the rest.
+  const baseWrappers = base.bashWrappers;
+  const overrideWrappers = override.bashWrappers;
+  if (baseWrappers && overrideWrappers) {
+    merged.bashWrappers = { ...baseWrappers, ...overrideWrappers };
+  } else if (baseWrappers) {
+    merged.bashWrappers = baseWrappers;
+  } else if (overrideWrappers) {
+    merged.bashWrappers = overrideWrappers;
   }
 
   // Permission: deep-shallow merge
@@ -416,6 +433,11 @@ export function loadAndMergeConfigs(
   const dialogKeysIssue = detectUnusableDialogKeys(merged);
   if (dialogKeysIssue) allIssues.push(dialogKeysIssue);
 
+  const wrapperArityIssue = detectUnusableWrapperDeclarations(
+    merged.bashWrappers,
+  );
+  if (wrapperArityIssue) allIssues.push(wrapperArityIssue);
+
   return {
     global: globalConfig,
     project: projectConfig,
@@ -480,6 +502,41 @@ export function detectDeprecatedPreviewCaps(
     `Permission config sets ${set.map((key) => `'${key}'`).join(" and ")}, ` +
     "which is deprecated and ignored. The prompt is bounded by " +
     "'promptMaxRows' and 'promptFieldMaxWidth' instead; remove the setting."
+  );
+}
+
+/**
+ * Detect a `bashWrappers` entry that re-states a built-in wrapper's arity.
+ *
+ * Deliberately a warning rather than a fail-closed rejection: the arity fields
+ * are ignored for a built-in name (the audited table decides where the
+ * subcommand starts), so the mistake buys more prompting, never less. Failing
+ * the whole config closed over it would make one redundant field a policy
+ * event, the same reasoning `detectUnusableDialogKeys` records.
+ *
+ * Pure: it takes the merged config and returns a message; the caller owns
+ * pushing it onto the issue list.
+ */
+export function detectUnusableWrapperDeclarations(
+  wrappers: BashWrappersConfig | undefined,
+): string | undefined {
+  if (wrappers === undefined) return undefined;
+  const offenders = Object.entries(wrappers)
+    .filter(
+      ([name, declaration]) =>
+        isBuiltinWrapperName(name) &&
+        (declaration.kind !== undefined ||
+          declaration.execFlags !== undefined ||
+          declaration.valueTakingOptions !== undefined ||
+          declaration.leadingOperand !== undefined),
+    )
+    .map(([name]) => name);
+  if (offenders.length === 0) return undefined;
+  return (
+    `'bashWrappers' re-declares the option arity of a built-in wrapper ` +
+    `(${offenders.join(", ")}). Only 'floor' is honored for a built-in: the ` +
+    "audited table decides where the subcommand starts, so the other fields " +
+    "are ignored."
   );
 }
 
