@@ -6,6 +6,12 @@ import { mergeFlatPermissions } from "#src/policy/permission-merge";
 import type { FlatPermissionConfig, PatternValue } from "#src/types";
 import { isDenyWithReason, isPermissionState } from "#src/types";
 import {
+  type DeclarationScope,
+  type DeclaredCommandEffects,
+  foldDeclaredCommandEffects,
+  NO_DECLARED_COMMAND_EFFECTS,
+} from "./command-effects-config";
+import {
   getGlobalConfigPath,
   getLegacyExtensionConfigPath,
   getLegacyGlobalPolicyPath,
@@ -208,6 +214,9 @@ function formatConfigIssues(error: ZodError): string[] {
  * - `permissionDialogKeys` replaces the base map whole, unlike `shellTools`.
  * - `bashWrappers` shallow-merges by command name, like `shellTools`.
  * - `promptNotifications` replaces the base list whole, like the arrays.
+ * - `commandEffects` is not merged here: its scope is load provenance the
+ *   review log reports, so `loadAndMergeConfigs` folds it per layer with the
+ *   scope stamped (`MergedConfigResult.declaredCommandEffects`).
  */
 // Scalar knobs merged by override-replaces-base; keep in sync with
 // PermissionSystemExtensionConfig booleans (debugLog, permissionReviewLog,
@@ -234,6 +243,7 @@ export function mergeUnifiedConfigs(
   // Number scalars: override replaces base when defined
   for (const key of [
     "forwardingTimeoutMs",
+    "promptTimeoutMs",
     "promptMaxRows",
     "promptFieldMaxWidth",
     "reviewLogFieldMaxWidth",
@@ -325,6 +335,8 @@ export interface MergedConfigResult {
   global: UnifiedPermissionConfig;
   project: UnifiedPermissionConfig;
   merged: UnifiedPermissionConfig;
+  /** Every layer's `commandEffects`, shallow-merged by command, scope stamped. */
+  declaredCommandEffects: DeclaredCommandEffects;
   issues: string[];
 }
 
@@ -366,6 +378,17 @@ export function loadAndMergeConfigs(
 
   // Start with empty
   let merged: UnifiedPermissionConfig = {};
+  let declared = NO_DECLARED_COMMAND_EFFECTS;
+  const foldDeclared = (
+    config: UnifiedPermissionConfig,
+    scope: DeclarationScope,
+  ): void => {
+    declared = foldDeclaredCommandEffects(
+      declared,
+      config.commandEffects,
+      scope,
+    );
+  };
 
   // 1. Legacy global policy
   if (existsSync(legacyGlobalPolicyPath)) {
@@ -378,6 +401,7 @@ export function loadAndMergeConfigs(
     // Legacy files are migrated away; the move-it guidance above is the
     // actionable signal, so strict-validation issues for them are suppressed.
     merged = mergeUnifiedConfigs(merged, legacy.config);
+    foldDeclared(legacy.config, "global");
   }
 
   // 2. Legacy extension runtime config (only if different from new global path)
@@ -395,6 +419,7 @@ export function loadAndMergeConfigs(
     );
     // See above: legacy-file validation issues are suppressed.
     merged = mergeUnifiedConfigs(merged, legacy.config);
+    foldDeclared(legacy.config, "global");
   }
 
   // 3. New global config
@@ -402,6 +427,7 @@ export function loadAndMergeConfigs(
   allIssues.push(...globalResult.issues);
   const globalConfig = globalResult.config;
   merged = mergeUnifiedConfigs(merged, globalConfig);
+  foldDeclared(globalConfig, "global");
 
   // 4. Legacy project policy — skipped when the project scope is withheld.
   if (includeProjectScope && existsSync(legacyProjectPolicyPath)) {
@@ -413,6 +439,7 @@ export function loadAndMergeConfigs(
     );
     // See above: legacy-file validation issues are suppressed.
     merged = mergeUnifiedConfigs(merged, legacy.config);
+    foldDeclared(legacy.config, "project");
   }
 
   // 5. New project config — skipped when the project scope is withheld, so an
@@ -423,6 +450,7 @@ export function loadAndMergeConfigs(
   allIssues.push(...projectResult.issues);
   const projectConfig = projectResult.config;
   merged = mergeUnifiedConfigs(merged, projectConfig);
+  foldDeclared(projectConfig, "project");
 
   const bashFallbackIssue = detectPermissiveBashFallback(merged.permission);
   if (bashFallbackIssue) allIssues.push(bashFallbackIssue);
@@ -442,6 +470,7 @@ export function loadAndMergeConfigs(
     global: globalConfig,
     project: projectConfig,
     merged,
+    declaredCommandEffects: declared,
     issues: allIssues,
   };
 }

@@ -4,6 +4,7 @@ import {
   resolveShellInvocation,
   type ShellInvocation,
 } from "#src/access-intent/tool-kind";
+import type { DeclaredCommandEffects } from "#src/config/command-effects-config";
 import type {
   BashWrappersConfig,
   ShellToolsConfig,
@@ -56,6 +57,11 @@ export interface ToolCallGateInputs {
    */
   getShellToolAliases(): ShellToolsConfig | undefined;
   /**
+   * The user's `commandEffects` declarations, scope stamped, so a declared
+   * command's path operands route by their declared effect.
+   */
+  getCommandEffects(): DeclaredCommandEffects;
+  /**
    * The configured command wrappers (`bashWrappers`), or `undefined` when none
    * are set. Relayed into the single `BashProgram.parse` so the wrapper
    * vocabulary and floor declarations reach every bash gate and the advisory
@@ -101,6 +107,7 @@ export class ToolCallGatePipeline {
     const bashProgram = shell?.command
       ? await BashProgram.parse(shell.command, normalizer, {
           workdir: shell.workdir,
+          commandEffects: this.inputs.getCommandEffects(),
           wrappers: this.inputs.getBashWrappers(),
         })
       : null;

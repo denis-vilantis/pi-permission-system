@@ -1,7 +1,7 @@
 {
   "name": "@gotgenes/pi-permission-system",
-  "version": "40.0.0",
-  "description": "Fork of @gotgenes/pi-permission-system (synced to upstream v40.0.0) with a language predicate and batch support for shellTools aliases (ctx_execute/ctx_batch_execute).",
+  "version": "42.0.0",
+  "description": "Fork of @gotgenes/pi-permission-system (synced to upstream v42.0.0) with a language predicate and batch support for shellTools aliases (ctx_execute/ctx_batch_execute).",
   "type": "module",
   "exports": {
     ".": {
@@ -92,6 +92,10 @@
   "dependencies": {
     "tree-sitter-bash": "^0.25.1",
     "web-tree-sitter": "^0.26.9",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
+  },
+  "allowScripts": {
+    "tree-sitter-bash@0.25.1": true,
+    "esbuild@0.28.2": true
   }
 }

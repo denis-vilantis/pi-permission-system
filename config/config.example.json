@@ -37,6 +37,13 @@
     "ctx_batch_execute": { "commandArgument": "commands", "commandItemArgument": "command" }
   },
 
+  "commandEffects": {
+    "git": {
+      "unlessOption": ["--output"],
+      "subcommands": { "log": "read", "status": "read", "diff": "read" }
+    }
+  },
+
   "permission": {
     "*": "ask",
     "path": {

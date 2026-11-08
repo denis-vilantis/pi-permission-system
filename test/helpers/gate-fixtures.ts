@@ -4,6 +4,10 @@
 import { vi } from "vitest";
 import type { AccessIntent } from "#src/access-intent/access-intent";
 import type { AskEscalator } from "#src/authority/authorizer-selection";
+import {
+  type DeclaredCommandEffects,
+  NO_DECLARED_COMMAND_EFFECTS,
+} from "#src/config/command-effects-config";
 import type {
   BashWrappersConfig,
   ShellToolsConfig,
@@ -295,6 +299,8 @@ export function makeGateInputs(
     getPathNormalizer?: () => PathNormalizer;
     getShellToolAliases?: () => ShellToolsConfig | undefined;
     getBashWrappers?: () => BashWrappersConfig | undefined;
+
+    getCommandEffects?: () => DeclaredCommandEffects;
   } = {},
 ): ToolCallGateInputs {
   return {
@@ -328,6 +334,10 @@ export function makeGateInputs(
     getBashWrappers:
       overrides.getBashWrappers ??
       vi.fn<() => BashWrappersConfig | undefined>(() => undefined),
+
+    getCommandEffects:
+      overrides.getCommandEffects ??
+      vi.fn<() => DeclaredCommandEffects>(() => NO_DECLARED_COMMAND_EFFECTS),
   };
 }
 
