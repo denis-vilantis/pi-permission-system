@@ -404,17 +404,10 @@ describe("bash command gate — an execution modifier inherits the verdict", () 
   it.each([
     "timeout --sig KILL 5 rm -rf /",
     "nice --adj 5 rm -rf /",
-    "time sudo rm -rf x",
     "time { rm -rf /tmp/x; }",
-    "timeout 5 bash -c 'rm x'",
-    "timeout -- 5 sudo rm x",
-    "timeout -s KILL -- 5 bash -c 'rm x'",
-    "nice -n 1 -- timeout -- 5 sudo rm x",
-    "timeout {5,sudo} rm x",
     // `D="5 sudo"` splits into a duration and a wrapper the gate never sees.
     "timeout $D pnpm test",
     "nice -n $N pnpm test",
-    "timeout $(echo 5 sudo) rm x",
   ])(
     "floors %s rather than resolving a misread inner command",
     async (command) => {
@@ -423,6 +416,60 @@ describe("bash command gate — an execution modifier inherits the verdict", () 
       expect(await decide(command, resolver)).toBe("ask");
     },
   );
+
+  // The modifier's floor holds, but the command the wrapper runs is one the
+  // `rm` rule denies, and that deny reaches the wrapper.
+  it.each([
+    "time sudo rm -rf x",
+    "timeout 5 bash -c 'rm x'",
+    "timeout -- 5 sudo rm x",
+    "timeout -s KILL -- 5 bash -c 'rm x'",
+    "nice -n 1 -- timeout -- 5 sudo rm x",
+    "timeout {5,sudo} rm x",
+    "timeout $(echo 5 sudo) rm x",
+  ])("denies %s, whose executed command a rule denies", async (command) => {
+    const resolver = makePrefixResolver("rm", "deny");
+
+    expect(await decide(command, resolver)).toBe("deny");
+  });
+});
+
+/**
+ * A deny on a command reaches every wrapper that runs it (#1164).
+ *
+ * The wrapper's own text never matches the rule for the command it runs, so
+ * the deny can only arrive through the wrapper unit's executed command.
+ */
+describe("bash command gate — a wrapper never weakens a deny on the command it runs", () => {
+  const wrappers = [
+    (cmd: string) => `sudo ${cmd}`,
+    (cmd: string) => `xargs ${cmd}`,
+    (cmd: string) => `find . -exec ${cmd} \\;`,
+    (cmd: string) => `env FOO=1 ${cmd}`,
+    (cmd: string) => `nohup ${cmd}`,
+    (cmd: string) => `doas ${cmd}`,
+    (cmd: string) => `time ${cmd}`,
+    (cmd: string) => `timeout 5 ${cmd}`,
+    (cmd: string) => `bash -c '${cmd}'`,
+    (cmd: string) => `eval '${cmd}'`,
+    (cmd: string) => `sudo bash -c 'cd /tmp && ${cmd}'`,
+  ];
+
+  const cases = [
+    { bare: "rm -rf x", prefix: "rm" },
+    { bare: "git push --force", prefix: "git push" },
+  ];
+
+  for (const wrap of wrappers) {
+    for (const { bare, prefix } of cases) {
+      it(`denies "${wrap(bare)}" as "${bare}" is denied`, async () => {
+        const resolver = makePrefixResolver(prefix, "deny");
+
+        expect(await decide(bare, resolver)).toBe("deny");
+        expect(await decide(wrap(bare), resolver)).toBe("deny");
+      });
+    }
+  }
 });
 
 /**
@@ -612,7 +659,7 @@ describe("bash command gate — a parse it could not resolve fails closed", () =
           normalizer,
           words,
         ).resolve(tree.rootNode, [], command);
-        return collectCommands(tree.rootNode, words, argumentSpellings);
+        return collectCommands(tree.rootNode, words, parser, argumentSpellings);
       } finally {
         tree.delete();
       }

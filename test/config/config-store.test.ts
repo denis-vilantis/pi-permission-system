@@ -1,55 +1,25 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ── Module mocks (hoisted) ─────────────────────────────────────────────────
 
-const {
-  mockLoadAndMergeConfigs,
-  mockLoadUnifiedConfig,
-  mockSyncPermissionSystemStatus,
-  mockBuildResolvedConfigLogEntry,
-  mockExistsSync,
-  mockMkdirSync,
-  mockWriteFileSync,
-  mockRenameSync,
-  mockUnlinkSync,
-} = vi.hoisted(() => ({
-  mockLoadAndMergeConfigs: vi.fn(),
-  mockLoadUnifiedConfig: vi.fn(),
-  mockSyncPermissionSystemStatus: vi.fn(),
-  mockBuildResolvedConfigLogEntry: vi.fn(),
-  mockExistsSync: vi.fn<(path: string) => boolean>(),
-  mockMkdirSync: vi.fn(),
-  mockWriteFileSync: vi.fn(),
-  mockRenameSync: vi.fn(),
-  mockUnlinkSync: vi.fn(),
-}));
+const { mockLoadAndMergeConfigs, mockBuildResolvedConfigLogEntry } = vi.hoisted(
+  () => ({
+    mockLoadAndMergeConfigs: vi.fn(),
+    mockBuildResolvedConfigLogEntry: vi.fn(),
+  }),
+);
 
-vi.mock("#src/config/config-loader", () => ({
+// Only the merge is replaced: `save()` reads the global file through the real
+// loader, against the real temporary directory each test stages.
+vi.mock("#src/config/config-loader", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("#src/config/config-loader")>()),
   loadAndMergeConfigs: mockLoadAndMergeConfigs,
-  loadUnifiedConfig: mockLoadUnifiedConfig,
-}));
-
-vi.mock("#src/config/status", () => ({
-  syncPermissionSystemStatus: mockSyncPermissionSystemStatus,
 }));
 
 vi.mock("#src/config/config-reporter", () => ({
   buildResolvedConfigLogEntry: mockBuildResolvedConfigLogEntry,
-}));
-
-vi.mock("node:fs", () => ({
-  existsSync: mockExistsSync,
-  mkdirSync: mockMkdirSync,
-  writeFileSync: mockWriteFileSync,
-  renameSync: mockRenameSync,
-  unlinkSync: mockUnlinkSync,
-  default: {
-    existsSync: mockExistsSync,
-    mkdirSync: mockMkdirSync,
-    writeFileSync: mockWriteFileSync,
-    renameSync: mockRenameSync,
-    unlinkSync: mockUnlinkSync,
-  },
 }));
 
 // ── Imports ────────────────────────────────────────────────────────────────
@@ -59,6 +29,14 @@ import {
   foldDeclaredCommandEffects,
   NO_DECLARED_COMMAND_EFFECTS,
 } from "#src/config/command-effects-config";
+import { ConfigFileReader } from "#src/config/config-file-reader";
+import type { MergedConfigResult } from "#src/config/config-loader";
+import {
+  getGlobalConfigDir,
+  getGlobalLocalConfigPath,
+  getLegacyGlobalPolicyPath,
+  getProjectConfigPath,
+} from "#src/config/config-paths";
 import {
   ConfigStore,
   type ConfigStoreDeps,
@@ -66,25 +44,23 @@ import {
 } from "#src/config/config-store";
 import { DEFAULT_EXTENSION_CONFIG } from "#src/config/extension-config";
 import type { ResolvedPolicyPaths } from "#src/config/policy-loader";
+import {
+  advanceStamp,
+  createTmpFixture,
+  type TmpFixture,
+} from "#test/helpers/tmp-fixture";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-function makePolicyPathProvider(
-  paths?: Partial<ResolvedPolicyPaths>,
-): ResolvedPolicyPathProvider {
+function makePolicyPathProvider(): ResolvedPolicyPathProvider {
   return {
     getResolvedPolicyPaths: vi.fn(
-      (): ResolvedPolicyPaths => ({
-        globalConfigPath: "/agent/config.json",
-        globalConfigExists: false,
-        projectConfigPath: null,
-        projectConfigExists: false,
-        agentsDir: "/agent/agents",
-        agentsDirExists: false,
-        projectAgentsDir: null,
-        projectAgentsDirExists: false,
-        ...paths,
-      }),
+      (): ResolvedPolicyPaths => [
+        { name: "global", path: "/agent/config.json", exists: false },
+        { name: "project", path: null, exists: false },
+        { name: "agent", path: "/agent/agents", exists: false },
+        { name: "project-agent", path: null, exists: false },
+      ],
     ),
   };
 }
@@ -106,41 +82,73 @@ function makeCommandCtx(
   } as unknown as ExtensionCommandContext;
 }
 
-function makeStore(overrides: Partial<ConfigStoreDeps> = {}): {
-  store: ConfigStore;
-  logger: ReturnType<typeof makeLogger>;
-} {
-  const logger = makeLogger();
-  const deps: ConfigStoreDeps = {
-    agentDir: "/test/agent",
-    policyPaths: makePolicyPathProvider(),
-    coreCommandWords: new Set(["sed"]),
-    wrapperCommandWords: new Set(["xargs"]),
-    logger,
+/** What a mocked `loadAndMergeConfigs` returns: a clean, default load unless overridden. */
+function mergeResult(
+  overrides: Partial<MergedConfigResult> = {},
+): MergedConfigResult {
+  return {
+    merged: { ...DEFAULT_EXTENSION_CONFIG },
+    declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
+    issues: [],
+    sources: [],
     ...overrides,
   };
-  return { store: new ConfigStore(deps), logger };
+}
+
+/** What a save wrote: the global machine-local file, parsed. */
+function readSavedConfig(agentDir: string): unknown {
+  return JSON.parse(readFileSync(getGlobalLocalConfigPath(agentDir), "utf-8"));
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 describe("ConfigStore", () => {
+  let fixture: TmpFixture;
+  let agentDir: string;
+
+  function makeStore(overrides: Partial<ConfigStoreDeps> = {}): {
+    store: ConfigStore;
+    logger: ReturnType<typeof makeLogger>;
+    configFiles: ConfigFileReader;
+  } {
+    const logger = makeLogger();
+    const configFiles = new ConfigFileReader();
+    const deps: ConfigStoreDeps = {
+      agentDir,
+      configFiles,
+      policyPaths: makePolicyPathProvider(),
+      coreCommandWords: new Set(["sed"]),
+      wrapperCommandWords: new Set(["xargs"]),
+      logger,
+      ...overrides,
+    };
+    return { store: new ConfigStore(deps), logger, configFiles };
+  }
+
+  function writeGlobalConfig(content: string): string {
+    return fixture.file(getGlobalConfigDir(agentDir), "config.json", content);
+  }
+
+  /** Stage the file a save writes: the global `config.local.json`. */
+  function writeSavedConfig(content: string): string {
+    return fixture.file(
+      getGlobalConfigDir(agentDir),
+      "config.local.json",
+      content,
+    );
+  }
+
   beforeEach(() => {
-    mockLoadAndMergeConfigs.mockReset().mockReturnValue({
-      declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-      merged: { ...DEFAULT_EXTENSION_CONFIG },
-      issues: [],
-    });
-    mockLoadUnifiedConfig.mockReset().mockReturnValue({ config: {} });
-    mockSyncPermissionSystemStatus.mockReset();
+    fixture = createTmpFixture();
+    agentDir = fixture.dir("config-store-agent-");
+    mockLoadAndMergeConfigs.mockReset().mockReturnValue(mergeResult());
     mockBuildResolvedConfigLogEntry
       .mockReset()
       .mockReturnValue({ resolved: true });
-    mockExistsSync.mockReset().mockReturnValue(false);
-    mockMkdirSync.mockReset();
-    mockWriteFileSync.mockReset();
-    mockRenameSync.mockReset();
-    mockUnlinkSync.mockReset();
+  });
+
+  afterEach(() => {
+    fixture.cleanup();
   });
 
   // ── current() ─────────────────────────────────────────────────────────
@@ -149,6 +157,25 @@ describe("ConfigStore", () => {
     it("returns DEFAULT_EXTENSION_CONFIG before any refresh", () => {
       const { store } = makeStore();
       expect(store.current()).toEqual(DEFAULT_EXTENSION_CONFIG);
+    });
+
+    it("is typed read-only, so a write into the shared parse fails to compile", () => {
+      // Never called: the claims are the `@ts-expect-error` directives, which
+      // `tsc` reports as unused if a write here ever compiles.
+      const writeInto = (store: ConfigStore): void => {
+        const config = store.current();
+        // @ts-expect-error the authorizer chain is the cached parse's array
+        config.authorizerChain?.push("judge");
+        if (config.shellTools) {
+          // @ts-expect-error a shellTools entry is the cached parse's object
+          config.shellTools.exec_command = { commandArgument: "cmd" };
+        }
+        for (const { entry } of Object.values(store.declaredCommandEffects())) {
+          // @ts-expect-error a commandEffects entry is the cached parse's object
+          entry.effects = "read";
+        }
+      };
+      expect(writeInto).toBeTypeOf("function");
     });
   });
 
@@ -162,47 +189,44 @@ describe("ConfigStore", () => {
 
     it("answers the issues the last load produced", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: ["first issue", "second issue"],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          issues: ["first issue", "second issue"],
+        }),
+      );
       store.refresh("/test/project", true);
       expect(store.getConfigIssues()).toEqual(["first issue", "second issue"]);
     });
 
     it("answers empty again once a reload finds the config clean", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: ["transient issue"],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          issues: ["transient issue"],
+        }),
+      );
       store.refresh("/test/project", true);
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: [],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(mergeResult());
       store.refresh("/test/project", true);
       expect(store.getConfigIssues()).toEqual([]);
     });
 
     it("appends a declaration the pure-reader core shadows", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: foldDeclaredCommandEffects(
-          NO_DECLARED_COMMAND_EFFECTS,
-          {
-            sed: { effects: "read" },
-            xargs: { effects: "read" },
-            git: { effects: "read" },
-          },
-          "global",
-        ),
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: ["first issue"],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          declaredCommandEffects: foldDeclaredCommandEffects(
+            NO_DECLARED_COMMAND_EFFECTS,
+            {
+              sed: { effects: "read" },
+              xargs: { effects: "read" },
+              git: { effects: "read" },
+            },
+            "global",
+          ),
+          issues: ["first issue"],
+        }),
+      );
       store.refresh("/test/project", true);
       expect(store.getConfigIssues()).toEqual([
         "first issue",
@@ -216,45 +240,49 @@ describe("ConfigStore", () => {
 
   describe("refresh()", () => {
     it("uses the passed cwd for loadAndMergeConfigs and includes the project scope when trusted", () => {
-      const { store } = makeStore();
+      const { store, configFiles } = makeStore();
       store.refresh("/my/project", true);
       expect(mockLoadAndMergeConfigs).toHaveBeenCalledWith(
-        "/test/agent",
+        configFiles,
+        agentDir,
         "/my/project",
-        expect.any(String),
         { includeProjectScope: true },
       );
     });
 
     it("withholds the project scope when the project is untrusted", () => {
-      const { store } = makeStore();
+      const { store, configFiles } = makeStore();
       store.refresh("/my/project", false);
       expect(mockLoadAndMergeConfigs).toHaveBeenCalledWith(
-        "/test/agent",
+        configFiles,
+        agentDir,
         "/my/project",
-        expect.any(String),
         { includeProjectScope: false },
       );
     });
 
     it("uses empty string cwd when no cwd is provided", () => {
-      const { store } = makeStore();
+      const { store, configFiles } = makeStore();
       store.refresh(undefined, true);
       expect(mockLoadAndMergeConfigs).toHaveBeenCalledWith(
-        "/test/agent",
+        configFiles,
+        agentDir,
         "",
-        expect.any(String),
         { includeProjectScope: true },
       );
     });
 
     it("updates current() with normalized merged result", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-        merged: { debugLog: true, permissionReviewLog: false, yoloMode: false },
-        issues: [],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          merged: {
+            debugLog: true,
+            permissionReviewLog: false,
+            yoloMode: false,
+          },
+        }),
+      );
       store.refresh(undefined, true);
       expect(store.current().debugLog).toBe(true);
       expect(store.current().permissionReviewLog).toBe(false);
@@ -274,11 +302,11 @@ describe("ConfigStore", () => {
     // is `ConfigIssueReporter`'s job; this field is not.
     it("records the issues on config.loaded as one joined string", () => {
       const { store, logger } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: ["first issue", "second issue"],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          issues: ["first issue", "second issue"],
+        }),
+      );
       store.refresh(undefined, true);
       expect(logger.debug).toHaveBeenCalledWith(
         "config.loaded",
@@ -295,22 +323,13 @@ describe("ConfigStore", () => {
       );
     });
 
-    // The load takes no context now, so it cannot notify or sync the status
-    // bar even by accident, which is the point: `PermissionSession` owns the
-    // status sync and `ConfigIssueReporter` owns the warning (#933).
-    it("does not sync the status bar", () => {
-      const { store } = makeStore();
-      store.refresh("/my/project", true);
-      expect(mockSyncPermissionSystemStatus).not.toHaveBeenCalled();
-    });
-
     it("carries piInfrastructureReadPaths from merged config into current()", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: NO_DECLARED_COMMAND_EFFECTS,
-        merged: { piInfrastructureReadPaths: ["/extra/path"] },
-        issues: [],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          merged: { piInfrastructureReadPaths: ["/extra/path"] },
+        }),
+      );
       store.refresh(undefined, true);
       expect(store.current().piInfrastructureReadPaths).toEqual([
         "/extra/path",
@@ -318,7 +337,7 @@ describe("ConfigStore", () => {
     });
   });
 
-  // ── save() ─────────────────────────────────────────────────────────────
+  // ── declaredCommandEffects() ──────────────────────────────────────────
 
   describe("declaredCommandEffects()", () => {
     const declared = foldDeclaredCommandEffects(
@@ -334,132 +353,175 @@ describe("ConfigStore", () => {
 
     it("answers what the last refresh loaded", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: declared,
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: [],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          declaredCommandEffects: declared,
+        }),
+      );
       store.refresh("/test/project", true);
       expect(store.declaredCommandEffects()).toBe(declared);
     });
 
-    it("survives a save, which rebuilds the runtime config", () => {
+    it("survives a save", () => {
       const { store } = makeStore();
-      mockLoadAndMergeConfigs.mockReturnValue({
-        declaredCommandEffects: declared,
-        merged: { ...DEFAULT_EXTENSION_CONFIG },
-        issues: [],
-      });
+      mockLoadAndMergeConfigs.mockReturnValue(
+        mergeResult({
+          declaredCommandEffects: declared,
+        }),
+      );
       store.refresh("/test/project", true);
       store.save(
         { ...DEFAULT_EXTENSION_CONFIG, debugLog: true },
         makeCommandCtx(),
       );
+      expect(readSavedConfig(agentDir)).toEqual(
+        expect.objectContaining({ debugLog: true }),
+      );
       expect(store.declaredCommandEffects()).toBe(declared);
     });
   });
 
+  // ── save() ─────────────────────────────────────────────────────────────
+
   describe("save()", () => {
-    it("writes merged config to the global path", () => {
-      const { store } = makeStore();
-      mockLoadUnifiedConfig.mockReturnValue({
-        config: { permission: { "*": "ask" } },
+    describe("when the write lands", () => {
+      it("writes the knobs to the global local file and reports it saved", () => {
+        const { store } = makeStore();
+        const saved = store.save(
+          { ...DEFAULT_EXTENSION_CONFIG, debugLog: true },
+          makeCommandCtx(),
+        );
+        expect(saved).toBe(true);
+        expect(readSavedConfig(agentDir)).toEqual({
+          debugLog: true,
+          permissionReviewLog: true,
+          doublePressToConfirm: true,
+        });
       });
-      const next = { ...DEFAULT_EXTENSION_CONFIG, debugLog: true };
-      const ctx = makeCommandCtx();
-      store.save(next, ctx);
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        expect.stringContaining(".tmp"),
-        expect.stringContaining('"debugLog": true'),
-        "utf-8",
-      );
-      expect(mockRenameSync).toHaveBeenCalled();
-    });
 
-    it("updates current() after a successful save", () => {
-      const { store } = makeStore();
-      const next = { ...DEFAULT_EXTENSION_CONFIG, debugLog: true };
-      store.save(next, makeCommandCtx());
-      expect(store.current().debugLog).toBe(true);
-    });
+      it("leaves the global config.json byte-identical", () => {
+        const original = '{\n  // mine\n  "debugLog": false\n}\n';
+        const path = writeGlobalConfig(original);
+        const { store } = makeStore();
 
-    it("calls syncPermissionSystemStatus after a successful save", () => {
-      const { store } = makeStore();
-      const ctx = makeCommandCtx();
-      store.save({ ...DEFAULT_EXTENSION_CONFIG }, ctx);
-      expect(mockSyncPermissionSystemStatus).toHaveBeenCalledWith(
-        ctx,
-        expect.any(Object),
-      );
-    });
+        store.save({ debugLog: true }, makeCommandCtx());
 
-    it("writes config.saved debug log after a successful save", () => {
-      const { store, logger } = makeStore();
-      store.save({ ...DEFAULT_EXTENSION_CONFIG }, makeCommandCtx());
-      expect(logger.debug).toHaveBeenCalledWith(
-        "config.saved",
-        expect.objectContaining({ debugLog: false }),
-      );
-    });
-
-    it("notifies with error and returns early when write fails", () => {
-      const mockNotify = vi.fn();
-      const ctx = makeCommandCtx({ ui: { notify: mockNotify } as never });
-      const { store, logger } = makeStore();
-      mockMkdirSync.mockImplementation(() => {
-        throw new Error("disk full");
+        expect(readFileSync(path, "utf-8")).toBe(original);
+        expect(readSavedConfig(agentDir)).toEqual({ debugLog: true });
       });
-      store.save({ ...DEFAULT_EXTENSION_CONFIG }, ctx);
-      expect(mockNotify).toHaveBeenCalledWith(
-        expect.stringContaining("Failed to save"),
-        "error",
-      );
-      // current() is not updated on failure
-      expect(store.current()).toEqual(DEFAULT_EXTENSION_CONFIG);
-      // no debug log on failure
-      expect(logger.debug).not.toHaveBeenCalledWith(
-        "config.saved",
-        expect.anything(),
-      );
+
+      it("keeps the keys of a valid existing file that it does not set", () => {
+        writeSavedConfig(
+          JSON.stringify({
+            permission: { bash: { "rm *": "deny" } },
+            piInfrastructureReadPaths: ["/extra/path"],
+            toolInputPreviewMaxLength: 800,
+          }),
+        );
+        const { store } = makeStore();
+        store.save(
+          { ...DEFAULT_EXTENSION_CONFIG, debugLog: true },
+          makeCommandCtx(),
+        );
+        expect(readSavedConfig(agentDir)).toEqual({
+          permission: { bash: { "rm *": "deny" } },
+          piInfrastructureReadPaths: ["/extra/path"],
+          toolInputPreviewMaxLength: 800,
+          debugLog: true,
+          permissionReviewLog: true,
+          doublePressToConfirm: true,
+        });
+      });
+
+      it("writes only the knobs it is given, keeping the file's others", () => {
+        writeSavedConfig(JSON.stringify({ permissionReviewLog: false }));
+        const { store } = makeStore();
+
+        store.save({ debugLog: true }, makeCommandCtx());
+
+        expect(readSavedConfig(agentDir)).toEqual({
+          debugLog: true,
+          permissionReviewLog: false,
+        });
+      });
+
+      it("writes the config.saved debug log", () => {
+        const { store, logger } = makeStore();
+        store.save({ ...DEFAULT_EXTENSION_CONFIG }, makeCommandCtx());
+        expect(logger.debug).toHaveBeenCalledWith(
+          "config.saved",
+          expect.objectContaining({ debugLog: false }),
+        );
+      });
     });
 
-    it("attempts cleanup of tmp file when write fails and tmp exists", () => {
-      const ctx = makeCommandCtx();
-      const { store } = makeStore();
-      mockMkdirSync.mockImplementation(() => {
-        throw new Error("disk full");
+    describe("when the write fails", () => {
+      it("notifies an error and leaves current() and the log alone", () => {
+        // An agent dir that is a regular file: creating the config directory
+        // beneath it fails with ENOTDIR.
+        agentDir = fixture.file(fixture.dir(), "not-a-directory");
+        const mockNotify = vi.fn();
+        const ctx = makeCommandCtx({ ui: { notify: mockNotify } as never });
+        const { store, logger } = makeStore();
+        const saved = store.save(
+          { ...DEFAULT_EXTENSION_CONFIG, debugLog: true },
+          ctx,
+        );
+        expect(saved).toBe(false);
+        expect(mockNotify).toHaveBeenCalledWith(
+          expect.stringContaining("Failed to save"),
+          "error",
+        );
+        expect(store.current()).toEqual(DEFAULT_EXTENSION_CONFIG);
+        expect(logger.debug).not.toHaveBeenCalledWith(
+          "config.saved",
+          expect.anything(),
+        );
       });
-      mockExistsSync.mockReturnValue(true);
-      store.save({ ...DEFAULT_EXTENSION_CONFIG }, ctx);
-      expect(mockUnlinkSync).toHaveBeenCalled();
     });
 
-    it("preserves an existing global toolInputPreviewMaxLength on save", () => {
-      const { store } = makeStore();
-      // Simulate a global config.json that already has the preview-length field.
-      mockLoadUnifiedConfig.mockReturnValue({
-        config: { toolInputPreviewMaxLength: 800 },
-      });
-      store.save({ ...DEFAULT_EXTENSION_CONFIG }, makeCommandCtx());
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        expect.stringContaining(".tmp"),
-        expect.stringContaining('"toolInputPreviewMaxLength": 800'),
-        "utf-8",
-      );
-    });
+    describe("when the existing file is invalid", () => {
+      it("refuses, keeping every rule the file holds", () => {
+        const original =
+          '{\n  "permission": { "bash": { "rm *": "deny" } },\n  "typoKey": true\n}\n';
+        const path = writeSavedConfig(original);
+        const mockNotify = vi.fn();
+        const ctx = makeCommandCtx({ ui: { notify: mockNotify } as never });
+        const { store, logger } = makeStore();
 
-    it("preserves an existing global piInfrastructureReadPaths on save", () => {
-      const { store } = makeStore();
-      // Simulate a global config.json that already has the infra-paths field.
-      mockLoadUnifiedConfig.mockReturnValue({
-        config: { piInfrastructureReadPaths: ["/extra/path"] },
+        const saved = store.save(
+          { ...DEFAULT_EXTENSION_CONFIG, debugLog: true },
+          ctx,
+        );
+
+        expect(saved).toBe(false);
+        expect(readFileSync(path, "utf-8")).toBe(original);
+        expect(mockNotify).toHaveBeenCalledWith(
+          `Refusing to save permission-system settings: '${path}' has problems a save would overwrite. Fix them by hand, then try again:\n- Unrecognized config key 'typoKey'.`,
+          "error",
+        );
+        expect(store.current()).toEqual(DEFAULT_EXTENSION_CONFIG);
+        expect(logger.debug).not.toHaveBeenCalledWith(
+          "config.saved",
+          expect.anything(),
+        );
       });
-      store.save({ ...DEFAULT_EXTENSION_CONFIG }, makeCommandCtx());
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        expect.stringContaining(".tmp"),
-        expect.stringContaining('"piInfrastructureReadPaths"'),
-        "utf-8",
-      );
+
+      it("refuses a config path that is a directory, leaving nothing beside it", () => {
+        const configDir = getGlobalConfigDir(agentDir);
+        fixture.subdir(configDir, "config.local.json");
+        const mockNotify = vi.fn();
+        const ctx = makeCommandCtx({ ui: { notify: mockNotify } as never });
+        const { store } = makeStore();
+
+        expect(store.save({ ...DEFAULT_EXTENSION_CONFIG }, ctx)).toBe(false);
+
+        expect(mockNotify).toHaveBeenCalledWith(
+          expect.stringContaining("Refusing to save"),
+          "error",
+        );
+        expect(readdirSync(configDir)).toEqual(["config.local.json"]);
+      });
     });
   });
 
@@ -486,31 +548,246 @@ describe("ConfigStore", () => {
       expect(mockProvider.getResolvedPolicyPaths).toHaveBeenCalled();
     });
 
-    it("passes legacy detection results to buildResolvedConfigLogEntry", () => {
+    it("reports a legacy global policy file found in the agent dir", () => {
+      fixture.file(agentDir, "pi-permissions.jsonc", "{}");
+      expect(getLegacyGlobalPolicyPath(agentDir)).toBe(
+        join(agentDir, "pi-permissions.jsonc"),
+      );
       const { store } = makeStore();
-      // Make one legacy path exist
-      mockExistsSync.mockImplementation((p: string) =>
-        p.includes("policies.json"),
-      );
       store.logResolvedPaths("/some/project");
-      expect(mockBuildResolvedConfigLogEntry).toHaveBeenCalledWith(
-        expect.objectContaining({
-          legacyGlobalPolicyDetected: expect.any(Boolean),
-          legacyProjectPolicyDetected: expect.any(Boolean),
-          legacyExtensionConfigDetected: expect.any(Boolean),
-        }),
-      );
+      expect(mockBuildResolvedConfigLogEntry).toHaveBeenCalledWith({
+        policyPaths: makePolicyPathProvider().getResolvedPolicyPaths(),
+        legacyGlobalPolicyDetected: true,
+        legacyProjectPolicyDetected: false,
+      });
     });
 
-    it("does not check project legacy path when no cwd is provided", () => {
+    it("reports a legacy project policy file found under the given cwd", () => {
+      const cwd = fixture.dir("config-store-project-");
+      fixture.file(join(cwd, ".pi", "agent"), "pi-permissions.jsonc", "{}");
       const { store } = makeStore();
-      store.logResolvedPaths(); // no cwd
-      // existsSync called for global and ext-config legacy paths only (not project)
-      const calls = mockExistsSync.mock.calls.map(([p]: [string]) => p);
-      const projectCalls = calls.filter(
-        (p) => p.includes("/null/") || p.includes("null"),
+      store.logResolvedPaths(cwd);
+      expect(mockBuildResolvedConfigLogEntry).toHaveBeenCalledWith({
+        policyPaths: makePolicyPathProvider().getResolvedPolicyPaths(),
+        legacyGlobalPolicyDetected: false,
+        legacyProjectPolicyDetected: true,
+      });
+    });
+
+    it("reports no legacy project policy when no cwd is provided", () => {
+      const { store } = makeStore();
+      store.logResolvedPaths();
+      expect(mockBuildResolvedConfigLogEntry).toHaveBeenCalledWith({
+        policyPaths: makePolicyPathProvider().getResolvedPolicyPaths(),
+        legacyGlobalPolicyDetected: false,
+        legacyProjectPolicyDetected: false,
+      });
+    });
+  });
+
+  // ── against real files ─────────────────────────────────────────────────
+
+  describe("against real files", () => {
+    beforeEach(async () => {
+      const { loadAndMergeConfigs } = await vi.importActual<
+        typeof import("#src/config/config-loader")
+      >("#src/config/config-loader");
+      mockLoadAndMergeConfigs.mockImplementation(loadAndMergeConfigs);
+    });
+
+    it("persists the double-press setting across the next refresh", () => {
+      const { store } = makeStore();
+      store.refresh(undefined, true);
+
+      store.save(
+        { ...store.current(), doublePressToConfirm: false },
+        makeCommandCtx(),
       );
-      expect(projectCalls).toHaveLength(0);
+      store.refresh(undefined, true);
+
+      expect(store.current().doublePressToConfirm).toBe(false);
+    });
+
+    describe("after a save", () => {
+      it("answers the saved knob, read back from the file", () => {
+        const { store } = makeStore();
+        store.refresh(undefined, true);
+
+        store.save(
+          { ...DEFAULT_EXTENSION_CONFIG, debugLog: true },
+          makeCommandCtx(),
+        );
+
+        expect(store.current().debugLog).toBe(true);
+      });
+
+      it("keeps the loaded settings it does not write", () => {
+        writeGlobalConfig(
+          JSON.stringify({
+            shellTools: { exec_command: { commandArgument: "cmd" } },
+          }),
+        );
+        const { store } = makeStore();
+        store.refresh(undefined, true);
+
+        store.save(
+          {
+            permissionReviewLog: true,
+            debugLog: false,
+            doublePressToConfirm: true,
+          },
+          makeCommandCtx(),
+        );
+
+        expect(store.current().shellTools).toEqual({
+          exec_command: { commandArgument: "cmd" },
+        });
+      });
+
+      it("copies no knob a trusted project set into the global file", () => {
+        const cwd = fixture.dir("config-store-project-");
+        fixture.file(
+          dirname(getProjectConfigPath(cwd)),
+          "config.json",
+          JSON.stringify({ debugLog: true }),
+        );
+        const { store } = makeStore();
+        store.refresh(cwd, true);
+
+        store.save({ doublePressToConfirm: false }, makeCommandCtx());
+
+        expect(readSavedConfig(agentDir)).toEqual({
+          doublePressToConfirm: false,
+        });
+      });
+
+      it("answers a trusted project's value for a knob the project also sets", () => {
+        const cwd = fixture.dir("config-store-project-");
+        fixture.file(
+          dirname(getProjectConfigPath(cwd)),
+          "config.json",
+          JSON.stringify({ debugLog: true }),
+        );
+        const { store } = makeStore();
+        store.refresh(cwd, true);
+
+        store.save(
+          { ...DEFAULT_EXTENSION_CONFIG, debugLog: false },
+          makeCommandCtx(),
+        );
+
+        expect(readSavedConfig(agentDir)).toEqual(
+          expect.objectContaining({ debugLog: false }),
+        );
+        expect(store.current().debugLog).toBe(true);
+      });
+    });
+
+    describe("an edit after the last refresh", () => {
+      it("is in current() at the next read, in both directions", () => {
+        const path = writeGlobalConfig(JSON.stringify({ debugLog: false }));
+        const { store } = makeStore();
+        store.refresh(undefined, true);
+
+        advanceStamp(path, JSON.stringify({ debugLog: true }));
+        expect(store.current().debugLog).toBe(true);
+
+        advanceStamp(path, JSON.stringify({ debugLog: false }));
+        expect(store.current().debugLog).toBe(false);
+      });
+
+      it("is in current() at the next read when it lands in the global local file", () => {
+        const path = fixture.file(
+          getGlobalConfigDir(agentDir),
+          "config.local.json",
+          JSON.stringify({ debugLog: false }),
+        );
+        const { store } = makeStore();
+        store.refresh(undefined, true);
+
+        advanceStamp(path, JSON.stringify({ debugLog: true }));
+
+        expect(store.current().debugLog).toBe(true);
+      });
+
+      it("is in declaredCommandEffects() at the next read", () => {
+        const path = writeGlobalConfig("{}");
+        const { store } = makeStore();
+        store.refresh(undefined, true);
+
+        advanceStamp(
+          path,
+          JSON.stringify({ commandEffects: { mytool: { effects: "read" } } }),
+        );
+
+        expect(store.declaredCommandEffects()).toEqual(
+          foldDeclaredCommandEffects(
+            NO_DECLARED_COMMAND_EFFECTS,
+            { mytool: { effects: "read" } },
+            "global",
+          ),
+        );
+      });
+
+      it("is in getConfigIssues() at the next read", () => {
+        const path = writeGlobalConfig("{}");
+        const { store } = makeStore();
+        store.refresh(undefined, true);
+
+        advanceStamp(path, JSON.stringify({ debugLo: true }));
+
+        expect(store.getConfigIssues()).toEqual([
+          `'${path}': Unrecognized config key 'debugLo'.`,
+        ]);
+      });
+
+      it("to an untrusted project's file loads nothing", () => {
+        const cwd = fixture.dir("config-store-project-");
+        const projectPath = fixture.file(
+          dirname(getProjectConfigPath(cwd)),
+          "config.json",
+          "{}",
+        );
+        const { store, logger } = makeStore();
+        store.refresh(cwd, false);
+
+        advanceStamp(projectPath, JSON.stringify({ debugLog: true }));
+
+        expect(store.current().debugLog).toBe(false);
+        expect(loadedEntries(logger)).toBe(1);
+      });
+
+      it("is loaded once, though the logger reads current() while it records the load", () => {
+        const path = writeGlobalConfig(JSON.stringify({ debugLog: false }));
+        const { store, logger } = makeStore();
+        logger.debug.mockImplementation(() => {
+          store.current();
+        });
+        store.refresh(undefined, true);
+
+        advanceStamp(path, JSON.stringify({ debugLog: true }));
+        store.current();
+
+        expect(loadedEntries(logger)).toBe(2);
+      });
+    });
+
+    it("loads an unchanged file once however often it is read", () => {
+      writeGlobalConfig(JSON.stringify({ debugLog: true }));
+      const { store, logger } = makeStore();
+      store.refresh(undefined, true);
+
+      store.current();
+      store.declaredCommandEffects();
+      store.getConfigIssues();
+
+      expect(loadedEntries(logger)).toBe(1);
     });
   });
 });
+
+/** How many `config.loaded` entries the store has written. */
+function loadedEntries(logger: ReturnType<typeof makeLogger>): number {
+  return logger.debug.mock.calls.filter(([event]) => event === "config.loaded")
+    .length;
+}

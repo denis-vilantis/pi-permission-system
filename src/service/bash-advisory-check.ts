@@ -1,4 +1,3 @@
-import type { BashWrappersConfig } from "#src/config/config-schema";
 import { BashProgram } from "#src/access-intent/bash/program";
 import { resolveBashCommandCheck } from "#src/handlers/gates/bash-command";
 import type { PathNormalizer } from "#src/path/path-normalizer";
@@ -32,9 +31,8 @@ export function resolveBashAdvisoryCheck(
   agentName: string | undefined,
   resolver: ScopedPermissionResolver,
   normalizer: PathNormalizer,
-  wrappers?: BashWrappersConfig,
 ): PermissionCheckResult {
-  const program = BashProgram.parseSync(command, normalizer, { wrappers });
+  const program = BashProgram.parseSync(command, normalizer);
   if (program === null) {
     return resolver.resolve({
       kind: "tool",

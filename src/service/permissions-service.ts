@@ -5,7 +5,6 @@ import type {
 import { buildAccessIntentForSurface } from "#src/access-intent/input-normalizer";
 import type { Authorizer } from "#src/authority/authorizer";
 import type { AuthorizerRegistrar } from "#src/authority/authorizer-registry";
-import type { BashWrappersConfig } from "#src/config/config-schema";
 import type { PathNormalizer } from "#src/path/path-normalizer";
 import type { PermissionsService } from "#src/service";
 import type {
@@ -35,12 +34,6 @@ interface ResolverForService {
 /** Narrow session view: hands out the cwd-bound path normalizer. */
 interface PathNormalizerProvider {
   getPathNormalizer(): PathNormalizer;
-  /**
-   * The session's command-wrapper vocabulary (`bashWrappers`), when the session
-   * exposes one. Optional so a test double that only answers for paths keeps
-   * working; a missing provider means no declarations, the built-in floor.
-   */
-  getBashWrappers?(): BashWrappersConfig | undefined;
 }
 
 /**
@@ -79,7 +72,6 @@ export class LocalPermissionsService implements PermissionsService {
         agentName,
         this.resolver,
         this.session.getPathNormalizer(),
-        this.session.getBashWrappers?.(),
       );
     }
     const intent = buildAccessIntentForSurface(

@@ -25,7 +25,7 @@ import {
 import type { PromptPayload } from "#src/presentation/prompt-payload";
 import { AnswerWindow } from "./answer-window";
 import { collapsePastedNewlines } from "./bracketed-paste";
-import type { DecisionSource, UserDecisionSurface } from "./decision-source";
+import type { Decider, UserDecisionSurface } from "./decider";
 import {
   type PermissionPromptDecision,
   type RequestPermissionOptions,
@@ -48,7 +48,8 @@ import {
  * module is the thin adapter that renders the model's state to lines, maps raw
  * keystrokes to {@link PromptEvent}s, and resolves the `ctx.ui.custom` promise
  * with the committed {@link PermissionPromptDecision}. The component renders
- * inline (never as an overlay).
+ * inline (never as an overlay), and declares itself a wait on a permission
+ * decision, so Pi reports the session as blocked while it is shown.
  */
 
 /** The subset of the session UI surface the inline dialog needs. */
@@ -182,7 +183,7 @@ function attributeToHuman(
   decision: UnattributedDecision,
   via: UserDecisionSurface,
 ): PermissionPromptDecision {
-  const decidedBy: DecisionSource = { kind: "user", via };
+  const decidedBy: Decider = { kind: "user", via };
   return { ...decision, decidedBy };
 }
 
@@ -257,7 +258,10 @@ export function presentInlinePermissionPrompt(
         clock,
       );
     },
-    { overlay: false },
+    // Pi 1.5.0+ reports `blocked` (OSC 7501) while the dialog is shown and
+    // restores the previous status when it closes; older Pi ignores the field.
+    // The title names no command, path, or target.
+    { overlay: false, blocked: { kind: "permission", message: title } },
   );
 }
 

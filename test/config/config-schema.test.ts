@@ -59,14 +59,30 @@ describe("unifiedConfigSchema", () => {
 
     it("accepts every sessionApprovalScope spelling", () => {
       for (const scope of ["parent-dir", "repo-root", 0, 3]) {
-        expect(unifiedConfigSchema.safeParse({ sessionApprovalScope: scope }).success).toBe(
-          true,
-        );
+        expect(
+          unifiedConfigSchema.safeParse({ sessionApprovalScope: scope })
+            .success,
+        ).toBe(true);
       }
     });
   });
 
   describe("invalid configs are rejected", () => {
+    it("rejects an unknown sessionApprovalScope string", () => {
+      expect(
+        unifiedConfigSchema.safeParse({ sessionApprovalScope: "repo" }).success,
+      ).toBe(false);
+    });
+
+    it("rejects a negative or fractional sessionApprovalScope", () => {
+      expect(
+        unifiedConfigSchema.safeParse({ sessionApprovalScope: -1 }).success,
+      ).toBe(false);
+      expect(
+        unifiedConfigSchema.safeParse({ sessionApprovalScope: 1.5 }).success,
+      ).toBe(false);
+    });
+
     it("rejects an unknown top-level key", () => {
       const result = unifiedConfigSchema.safeParse({ unknownField: "x" });
       expect(result.success).toBe(false);
@@ -90,21 +106,6 @@ describe("unifiedConfigSchema", () => {
     it("rejects a zero toolInputPreviewMaxLength", () => {
       expect(
         unifiedConfigSchema.safeParse({ toolInputPreviewMaxLength: 0 }).success,
-      ).toBe(false);
-    });
-
-    it("rejects an unknown sessionApprovalScope string", () => {
-      expect(
-        unifiedConfigSchema.safeParse({ sessionApprovalScope: "repo" }).success,
-      ).toBe(false);
-    });
-
-    it("rejects a negative or fractional sessionApprovalScope", () => {
-      expect(
-        unifiedConfigSchema.safeParse({ sessionApprovalScope: -1 }).success,
-      ).toBe(false);
-      expect(
-        unifiedConfigSchema.safeParse({ sessionApprovalScope: 1.5 }).success,
       ).toBe(false);
     });
 
@@ -722,6 +723,23 @@ describe("buildPermissionsJsonSchema", () => {
     expect(typeof properties.yoloMode.markdownDescription).toBe("string");
   });
 
+  it("documents each authorizerChain entry as a registered link name", () => {
+    const properties = schema.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const chain = properties.authorizerChain;
+    const item = chain.items as Record<string, unknown>;
+
+    expect(item.description).toEqual(
+      expect.stringContaining("registers as model-judge"),
+    );
+    expect(item.markdownDescription).toEqual(
+      expect.stringContaining("registerAuthorizer"),
+    );
+    expect(chain.examples).toEqual([["model-judge"]]);
+  });
+
   it("preserves the permission examples", () => {
     const properties = schema.properties as Record<
       string,
@@ -807,73 +825,6 @@ describe("config/config.example.json", () => {
     ) as unknown;
     const result = unifiedConfigSchema.safeParse(example);
     expect(result.success ? [] : result.error.issues).toEqual([]);
-  });
-});
-
-describe("bashWrappers field", () => {
-  it("accepts a declared prefix wrapper", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: {
-        rtk: {
-          floor: "inherit",
-          kind: "prefix",
-          valueTakingOptions: ["-o"],
-          leadingOperand: false,
-        },
-      },
-    });
-    expect(result.success).toBe(true);
-  });
-
-  it("accepts a declared exec wrapper", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: { myfind: { kind: "exec", execFlags: ["-run"] } },
-    });
-    expect(result.success).toBe(true);
-  });
-
-  it("accepts a floor-only entry for a built-in wrapper", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: { xargs: { floor: "inherit" } },
-    });
-    expect(result.success).toBe(true);
-  });
-
-  it("rejects an exec wrapper with no exec flag", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: { myfind: { kind: "exec" } },
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects execFlags on a prefix wrapper", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: { rtk: { execFlags: ["-run"] } },
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects prefix fields on an exec wrapper", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: {
-        myfind: { kind: "exec", execFlags: ["-run"], leadingOperand: true },
-      },
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects an unknown field inside a declaration", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: { rtk: { floor: "inherit", extra: true } },
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects a floor other than ask or inherit", () => {
-    const result = unifiedConfigSchema.safeParse({
-      bashWrappers: { rtk: { floor: "allow" } },
-    });
-    expect(result.success).toBe(false);
   });
 });
 

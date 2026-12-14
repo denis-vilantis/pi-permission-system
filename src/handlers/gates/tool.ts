@@ -5,8 +5,15 @@ import {
   classifyToolKind,
   type ShellInvocation,
 } from "#src/access-intent/tool-kind";
+import type { DenyCoverage } from "#src/policy/permission-resolver";
 import {
+  bashCoveredDenies,
+  type CoveredDenies,
+  NO_COVERED_DENIES,
   type SessionApprovalSuggestion,
+  type SessionPatternsSuggestion,
+  suggestBashChainSessionPatterns,
+  suggestBashSessionPattern,
   suggestExactSessionPattern,
   suggestPathSessionPattern,
   suggestSessionPattern,
@@ -15,6 +22,7 @@ import { buildToolAskPayload } from "#src/presentation/tool-ask-payload";
 import { SessionApproval } from "#src/session/session-approval";
 import type { ToolPreviewFormatter } from "#src/tool-input/tool-preview-formatter";
 import type { AskingBashUnit, PermissionCheckResult } from "#src/types";
+import { COMPUTED_ARITHMETIC_SENTINEL } from "./bash-command";
 import type { GateDescriptor } from "./descriptor";
 import {
   accessFactsFromPath,
@@ -35,22 +43,28 @@ import type { ToolCallContext } from "./types";
 export interface ToolPathAccess {
   readonly path: AccessPath;
   readonly approvalPatterns: readonly string[];
+  /**
+   * The config denies the path's directory scope would cover on the tool's
+   * surface, which is why `approvalPatterns` is the exact path. Absent or
+   * empty when it covers none.
+   */
+  readonly coveredDenies?: readonly string[];
 }
 
 /**
- * Derive the value used for session-approval pattern suggestions on a gate that
- * is not bash.
+ * Derive the value used for session-approval pattern suggestions.
  *
- * MCP → qualified target; everything else → catch-all wildcard. Bash never
- * reaches here ({@link bashSessionOption} owns it), and a path-bearing tool
- * that resolved a path never does either — its suggestion comes from the
- * already-derived {@link ToolPathAccess} patterns.
+ * Bash → command string; MCP → qualified target; everything else → catch-all
+ * wildcard. A path-bearing tool that resolved a path never reaches here — its
+ * suggestion comes from the already-derived {@link ToolPathAccess} patterns.
  */
 function deriveSuggestionValue(
   toolName: string,
   check: PermissionCheckResult,
 ): string {
   switch (classifyToolKind(toolName)) {
+    case "bash":
+      return check.command ?? "";
     case "mcp":
       return check.target ?? "mcp";
     default:
@@ -82,12 +96,23 @@ interface SessionOption {
   readonly label: string;
 }
 
-/** The session option for a path-bearing tool, from its derived patterns. */
+/**
+ * The session option for a path-bearing tool, from its derived patterns, its
+ * label naming the config denies a directory scope would have covered.
+ */
 function pathSessionOption(
   gateSurface: string,
-  approvalPatterns: readonly string[],
+  { approvalPatterns, coveredDenies }: ToolPathAccess,
 ): SessionOption {
-  const suggestion = suggestPathSessionPattern(gateSurface, approvalPatterns);
+  return optionFromPatterns(
+    suggestPathSessionPattern(gateSurface, approvalPatterns, coveredDenies),
+  );
+}
+
+/** The session option recording every pattern a suggestion names. */
+function optionFromPatterns(
+  suggestion: SessionPatternsSuggestion,
+): SessionOption {
   return {
     approval: SessionApproval.forPatterns(
       suggestion.surface,
@@ -97,8 +122,58 @@ function pathSessionOption(
   };
 }
 
-/** Wrap a suggestion as the session option the descriptor carries. */
-function fromSuggestion(suggestion: SessionApprovalSuggestion): SessionOption {
+/**
+ * The session option for a gate whose value is not a path.
+ *
+ * A bash chain with several units still asking grants one pattern per unit:
+ * the answer covers every one of them, so the grant has to as well, rather
+ * than only the unit the prompt's value names. Each unit's covered denies are
+ * already stamped on the check ({@link withCoveredDenies}).
+ */
+function valueSessionOption(
+  toolName: string,
+  gateSurface: string,
+  check: PermissionCheckResult,
+  coveredDenies: CoveredDenies,
+): SessionOption {
+  const askingUnits = check.askingUnits ?? [];
+  if (gateSurface === "bash" && askingUnits.length > 1) {
+    return optionFromPatterns(
+      suggestBashChainSessionPatterns(
+        askingUnits.map((unit) => ({
+          command: unit.command,
+          ...(unit.coveredDenies === undefined
+            ? {}
+            : { coveredDenies: unit.coveredDenies }),
+          ...(unit.floor === COMPUTED_ARITHMETIC_SENTINEL
+            ? { exact: true }
+            : {}),
+        })),
+      ),
+    );
+  }
+  if (
+    gateSurface === "bash" &&
+    check.floor === COMPUTED_ARITHMETIC_SENTINEL
+  ) {
+    // A floored ask is not the wrapper's arity the user reviewed: an arity
+    // wildcard (`echo *`) would approve a later `echo $((other))` whose
+    // arithmetic floor a session grant skips. Offer only the exact command.
+    const exact = suggestExactSessionPattern(
+      "bash",
+      deriveSuggestionValue("bash", check),
+    );
+    return {
+      approval: SessionApproval.single(exact.surface, exact.pattern),
+      label: exact.label,
+    };
+  }
+  const suggestion = suggestValueSessionPattern(
+    toolName,
+    gateSurface,
+    check,
+    coveredDenies,
+  );
   return {
     approval: SessionApproval.single(suggestion.surface, suggestion.pattern),
     label: suggestion.label,
@@ -106,126 +181,46 @@ function fromSuggestion(suggestion: SessionApprovalSuggestion): SessionOption {
 }
 
 /**
- * The units of a bash ask that still need answering, deduped in chain order.
- *
- * `askingUnits` is the chain-aware answer (#1030) and is set on every asking
- * chain winner; the fallback covers a check built without it.
- */
-function askingBashUnits(
-  check: PermissionCheckResult,
-): readonly AskingBashUnit[] {
-  const listed = check.askingUnits ?? [];
-  if (listed.length > 0) {
-    const seen = new Set<string>();
-    return listed.filter((unit) => {
-      if (seen.has(unit.command)) return false;
-      seen.add(unit.command);
-      return true;
-    });
-  }
-  const command = check.command ?? "";
-  return command.trim() === "" ? [] : [{ command, floor: check.floor }];
-}
-
-/**
- * The "for this session" option for a bash ask, or `undefined` when there is
- * no command to name.
- *
- * A floor or an inherited verdict means the wrapper is not the reviewed
- * subject: its arguments are the command that runs. The arity wildcard
- * (`xargs *`, `timeout *`) therefore grants every future call of the wrapper,
- * while answering neither the floor nor the inner rule on replay.
- *
- * - An inherited unit (#803, #963, declared `floor: "inherit"`) offers the
- *   rule on the command that decided it ({@link PermissionCheckResult.decidedUnit}),
- *   which is the text the inner resolution consults on the next call.
- * - A plain floor, any wrapper ask whose own text decided it (a catch-all ask,
- *   or a rule naming the wrapper), or an inherited verdict whose deciding
- *   command is not on the wire, offers the **exact** asking unit text — one
- *   grant per unit of a chain — because no wildcard can name an argument list
- *   the reviewer never saw.
- */
-function bashSessionOption(
-  check: PermissionCheckResult,
-): SessionOption | undefined {
-  const units = askingBashUnits(check);
-  if (units.length === 0) return undefined;
-
-  if (check.floorExemption !== undefined) {
-    const decided = check.decidedUnit?.trim() ?? "";
-    if (decided !== "") {
-      return fromSuggestion(suggestSessionPattern("bash", decided));
-    }
-  }
-
-  const wrapperSubject =
-    check.floor !== undefined ||
-    check.floorExemption !== undefined ||
-    check.executedUnit !== undefined ||
-    units.some((unit) => unit.floor !== undefined);
-  if (wrapperSubject) return exactUnitOption(units);
-
-  return fromSuggestion(suggestSessionPattern("bash", units[0].command));
-}
-
-/**
- * One exact grant per asking unit, sharing one label.
- *
- * `suggestPathSessionPattern` is reused for its label join — the same
- * `"a", "b"` rendering a multi-pattern path grant gets — because the label
- * must name every stored pattern, not a count.
- */
-function exactUnitOption(
-  units: readonly AskingBashUnit[],
-): SessionOption | undefined {
-  const patterns = [
-    ...new Set(
-      units
-        .map((unit) => unit.command.trim())
-        .filter((command) => command !== ""),
-    ),
-  ];
-  if (patterns.length === 0) return undefined;
-  if (patterns.length === 1) {
-    return fromSuggestion(suggestExactSessionPattern("bash", patterns[0]));
-  }
-  return {
-    approval: SessionApproval.forPatterns("bash", patterns),
-    label: suggestPathSessionPattern("bash", patterns).label,
-  };
-}
-
-/** The session option for a gate whose value is not a path. */
-function valueSessionOption(
-  toolName: string,
-  gateSurface: string,
-  check: PermissionCheckResult,
-): SessionOption | undefined {
-  if (gateSurface === "bash") return bashSessionOption(check);
-  return fromSuggestion(
-    suggestValueSessionPattern(toolName, gateSurface, check),
-  );
-}
-
-/**
  * The session approval for a gate whose value is not a path.
  *
  * A Pi MCP tool is approved by its own full name, which is one of its `mcp`
  * candidates: exactly the tool asked about, never the wider server prefix the
- * proxy target heuristic would suggest.
+ * proxy target heuristic would suggest. A bash command's suggestion says when
+ * its arity pattern would cover a config deny.
  */
 function suggestValueSessionPattern(
   toolName: string,
   gateSurface: string,
   check: PermissionCheckResult,
+  coveredDenies: CoveredDenies,
 ): SessionApprovalSuggestion {
   if (classifyToolKind(toolName) === "mcp-tool") {
     return suggestExactSessionPattern(gateSurface, toolName.trim());
+  }
+  if (gateSurface === "bash") {
+    return suggestBashSessionPattern(
+      deriveSuggestionValue(gateSurface, check),
+      coveredDenies,
+    );
   }
   return suggestSessionPattern(
     gateSurface,
     deriveSuggestionValue(gateSurface, check),
   );
+}
+
+/** What else the per-tool gate knows about the call, when the pipeline resolved it. */
+interface ToolGateOptions {
+  /** The path-bearing tool's resolved path and the session scope it grants. */
+  pathAccess?: ToolPathAccess;
+  /** The shell invocation, when the tool is native `bash` or an aliased shell tool. */
+  shell?: ShellInvocation | null;
+  /**
+   * The policy's deny coverage; absent, no deny is reported covered. A config
+   * deny outranks every session rule regardless, so its absence costs the
+   * label's accuracy, never a bypass.
+   */
+  denyCoverage?: DenyCoverage;
 }
 
 /**
@@ -238,10 +233,17 @@ export function describeToolGate(
   tcc: ToolCallContext,
   check: PermissionCheckResult,
   formatter: ToolPreviewFormatter,
-  pathAccess?: ToolPathAccess,
-  shell?: ShellInvocation | null,
+  { pathAccess, shell, denyCoverage }: ToolGateOptions = {},
 ): GateDescriptor {
   const gateSurface = gateSurfaceOf(tcc.toolName, shell);
+  const coveredDenies: CoveredDenies = denyCoverage
+    ? (pattern) =>
+        denyCoverage.denyPatternsCoveredBy(
+          "bash",
+          [pattern],
+          tcc.agentName ?? undefined,
+        )
+    : NO_COVERED_DENIES;
 
   const permissionLogContext = formatter.getPermissionLogContext(
     check,
@@ -249,10 +251,14 @@ export function describeToolGate(
     PATH_BEARING_TOOLS,
   );
 
+  // The chain's session option and the units a narrowing reads share one
+  // stamping of each asking unit's covered denies.
+  const stamped = withCoveredDenies(check, coveredDenies);
+
   // The session approval and label for the "for this session" option.
   const sessionOption = pathAccess
-    ? pathSessionOption(gateSurface, pathAccess.approvalPatterns)
-    : valueSessionOption(tcc.toolName, gateSurface, check);
+    ? pathSessionOption(gateSurface, pathAccess)
+    : valueSessionOption(tcc.toolName, gateSurface, stamped, coveredDenies);
 
   const payload = buildToolAskPayload({
     check,
@@ -277,22 +283,20 @@ export function describeToolGate(
     : {
         ...accessFactsFromValue(gateSurface, decisionValue),
         ...floorFact(check),
-        ...askingUnitsFact(check),
+        ...askingUnitsFact(stamped),
       };
 
   return {
     surface: gateSurface,
     input: tcc.input,
     payload,
-    sessionApproval: sessionOption?.approval,
+    sessionApproval: sessionOption.approval,
     promptDetails: {
       source: "tool_call",
       agentName: tcc.agentName,
       toolCallId: tcc.toolCallId,
       toolName: tcc.toolName,
-      ...(sessionOption === undefined
-        ? {}
-        : { sessionLabel: sessionOption.label }),
+      sessionLabel: sessionOption.label,
       accessIntent,
       ...permissionLogContext,
     },
@@ -307,6 +311,27 @@ export function describeToolGate(
       surface: gateSurface,
       value: decisionValue,
     },
+  };
+}
+
+/**
+ * The check with each asking unit stamped with the config denies its arity
+ * session pattern would cover, so the chain's session option and the units a
+ * narrowing reads are built from one decision. A unit that covers none keeps
+ * no key, and a check that lists no asking units is returned as is, so the
+ * lookup is consulted only for a bash chain.
+ */
+function withCoveredDenies(
+  check: PermissionCheckResult,
+  coveredDenies: CoveredDenies,
+): PermissionCheckResult {
+  if (check.askingUnits === undefined) return check;
+  return {
+    ...check,
+    askingUnits: check.askingUnits.map((unit) => {
+      const denies = bashCoveredDenies(unit.command, coveredDenies);
+      return denies.length === 0 ? unit : { ...unit, coveredDenies: denies };
+    }),
   };
 }
 
@@ -346,7 +371,9 @@ function floorFact(check: PermissionCheckResult): { floor?: string } {
 /**
  * Every unit of a bash chain the child left asking, as a child-fixed fact for
  * the wire, so the serving node judges each command rather than the winner
- * alone (#1030). Absent when the check lists none.
+ * alone (#1030), each with the config denies its session pattern avoided, so
+ * a narrowing keeps the pattern the gate chose. Absent when the check lists
+ * none.
  */
 function askingUnitsFact(check: PermissionCheckResult): {
   askingUnits?: AskingBashUnit[];

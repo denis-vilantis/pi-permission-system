@@ -1,7 +1,7 @@
 {
   "name": "@gotgenes/pi-permission-system",
-  "version": "42.0.0",
-  "description": "Fork of @gotgenes/pi-permission-system (synced to upstream v42.0.0) with a language predicate and batch support for shellTools aliases (ctx_execute/ctx_batch_execute).",
+  "version": "52.0.0",
+  "description": "Fork of @gotgenes/pi-permission-system (synced to upstream v52.0.0) with a language predicate and batch support for shellTools aliases (ctx_execute/ctx_batch_execute).",
   "type": "module",
   "exports": {
     ".": {
@@ -29,7 +29,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build:types": "rollup -c rollup.dts.config.mjs",
-    "prepack": "pnpm run build:types",
+    "prepack": "npm run build:types",
     "gen:schema": "node --experimental-strip-types scripts/generate-permissions-schema.ts && biome format --write schemas/permissions.schema.json",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -40,8 +40,7 @@
     "measure:statement-operands": "node scripts/measure-statement-operands.mjs",
     "measure:unresolved-redirects": "node scripts/measure-unresolved-redirects.mjs",
     "measure:wrapper-transparency": "node scripts/measure-wrapper-transparency.mjs",
-    "lint:md": "rumdl check *.md docs/**/*.md",
-    "lint": "biome check . && eslint . && pnpm run lint:md"
+    "lint:md": "rumdl check *.md docs/**/*.md"
   },
   "keywords": [
     "pi-package",
@@ -63,8 +62,12 @@
     "type": "git",
     "url": "git+https://github.com/denis-vilantis/pi-permission-system.git"
   },
+  "homepage": "https://github.com/denis-vilantis/pi-permission-system#readme",
+  "bugs": {
+    "url": "https://github.com/denis-vilantis/pi-permission-system/issues"
+  },
   "engines": {
-    "node": ">=22"
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   },
   "publishConfig": {
     "access": "public"
@@ -79,17 +82,18 @@
     "@earendil-works/pi-tui": ">=1.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.11",
-    "@earendil-works/pi-coding-agent": "1.0.0",
-    "@earendil-works/pi-tui": "1.0.0",
+    "@biomejs/biome": "^2.6.8",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@earendil-works/pi-tui": "1.6.1",
     "@types/node": "^22.15.3",
-    "rollup": "^4.63.1",
+    "rollup": "^4.68.8",
     "rollup-plugin-dts": "^6.5.1",
-    "rumdl": "0.2.24",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.11"
+    "rumdl": "0.3.5",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.1.1"
   },
   "dependencies": {
+    "jsonc-parser": "^3.3.1",
     "tree-sitter-bash": "^0.25.1",
     "web-tree-sitter": "^0.26.9",
     "zod": "^4.6.7"

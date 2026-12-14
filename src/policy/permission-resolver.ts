@@ -25,6 +25,22 @@ export interface ScopedPermissionResolver {
 }
 
 /**
+ * What a gate asks of the policy to make a session suggestion deny-aware: the
+ * config `deny` patterns a session pattern, given its spellings, would cover.
+ *
+ * A separate role from {@link ScopedPermissionResolver}, which stays
+ * single-method so a fixture cannot stub one resolution method and forget
+ * another.
+ */
+export interface DenyCoverage {
+  denyPatternsCoveredBy(
+    surface: string,
+    spellings: readonly string[],
+    agentName?: string,
+  ): readonly string[];
+}
+
+/**
  * Reduce a gate-emitted {@link AccessIntent} to the string-based
  * {@link ResolvedAccessIntent} the manager consumes.
  *
@@ -65,7 +81,11 @@ function toResolvedIntent(
  * - `sessionRules` — narrowed to `getRuleset` (ISP: the resolver only reads, never records)
  */
 export class PermissionResolver
-  implements ScopedPermissionResolver, SkillPermissionChecker, PolicyIssueSource
+  implements
+    ScopedPermissionResolver,
+    DenyCoverage,
+    SkillPermissionChecker,
+    PolicyIssueSource
 {
   constructor(
     private readonly permissionManager: ScopedPermissionManager,
@@ -138,6 +158,34 @@ export class PermissionResolver
 
   isToolFullyDenied(toolName: string, agentName?: string): boolean {
     return this.permissionManager.isToolFullyDenied(toolName, agentName);
+  }
+
+  /**
+   * The config `deny` patterns a session pattern, given its spellings, would
+   * cover.
+   *
+   * A bare surface family (`path`, `external_directory`) is folded over its
+   * directional members, each deny once in member order: sugar expansion
+   * leaves no composed rule on the bare name, and a grant there is recorded
+   * on both members.
+   */
+  denyPatternsCoveredBy(
+    surface: string,
+    spellings: readonly string[],
+    agentName?: string,
+  ): string[] {
+    const members = surfaceFamilyMembers(surface) ?? [surface];
+    return [
+      ...new Set(
+        members.flatMap((member) =>
+          this.permissionManager.denyPatternsCoveredBy(
+            member,
+            spellings,
+            agentName,
+          ),
+        ),
+      ),
+    ];
   }
 
   getPolicyIssues(agentName?: string): string[] {

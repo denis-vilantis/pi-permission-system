@@ -7,7 +7,8 @@
  * service↔gate registry sharing, and `ready`-after-publish ordering.
  *
  * Every test runs the factory, which mutates three process-global
- * `Symbol.for()` slots and reads `PI_CODING_AGENT_DIR`. The shared
+ * `Symbol.for()` slots and reads `PI_CODING_AGENT_DIR` and
+ * `PI_CODING_AGENT_SESSION_DIR`. The shared
  * `beforeEach`/`afterEach` isolate the agent dir to a tmpdir and clear every
  * global slot so factory runs do not leak across tests.
  */
@@ -22,16 +23,14 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import {
-  createEventBus,
-  type ExtensionAPI,
-} from "@earendil-works/pi-coding-agent";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { unregisteredLinkMessage } from "#src/authority/authorizer-chain-audit";
 import { childNodeAbsentMessage } from "#src/authority/child-node-audit";
+import { servingHeartbeatPath } from "#src/authority/forwarding-liveness";
 import {
   createPermissionForwardingLocation,
   type ForwardedPermissionRequest,
@@ -50,7 +49,6 @@ import {
 } from "#src/config/config-paths";
 import { DEFAULT_EXTENSION_CONFIG } from "#src/config/extension-config";
 import { SESSION_ENDED_REASON } from "#src/handlers/lifecycle";
-import piPermissionSystemExtension from "#src/index";
 import { getPermissionsService } from "#src/service";
 import {
   PERMISSIONS_READY_CHANNEL,
@@ -58,7 +56,8 @@ import {
 } from "#src/service/permission-events";
 import { publishServingHeartbeat } from "#test/helpers/forwarding-fixtures";
 import { makePromptOptions } from "#test/helpers/handler-fixtures";
-import { makeFakePi } from "#test/helpers/make-fake-pi";
+import { bootExtension, makeFakePi } from "#test/helpers/make-fake-pi";
+import { advanceStamp } from "#test/helpers/tmp-fixture";
 
 const SUBAGENT_REGISTRY_KEY = Symbol.for(
   "@gotgenes/pi-permission-system:subagent-registry",
@@ -90,6 +89,9 @@ beforeEach(() => {
   }
   agentDir = mkdtempSync(join(tmpdir(), "pi-perm-comp-root-"));
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  // A host that relocated its session store would move the forwarding tree out
+  // of this tmpdir; the test that wants that sets it itself.
+  vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", undefined);
 });
 
 afterEach(() => {
@@ -274,7 +276,7 @@ async function approveForwardedRequest(
 describe("event-handler registration completeness", () => {
   it("registers a handler for every required event exactly once", () => {
     const pi = makeFakePi();
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     expect([...pi.handlers.keys()].sort()).toEqual(EXPECTED_HANDLERS);
   });
@@ -300,14 +302,12 @@ describe("subagent registry sharing across factory instances", () => {
     // every session's ResourceLoader creates a separate bus).
     const parentBus = createEventBus();
     const childBus = createEventBus();
-    piPermissionSystemExtension(
-      makeFakePi({ events: parentBus }) as unknown as ExtensionAPI,
-    );
+    bootExtension(makeFakePi({ events: parentBus }));
     const childPi = makeFakePi({
       events: childBus,
       toolNames: ["read"],
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     // The child session is announced on the *parent's* bus only; the parent's
     // lifecycle subscription writes it into the shared global registry.
@@ -364,11 +364,9 @@ describe("subagent registry sharing across factory instances", () => {
 
     const parentBus = createEventBus();
     const childBus = createEventBus();
-    piPermissionSystemExtension(
-      makeFakePi({ events: parentBus }) as unknown as ExtensionAPI,
-    );
+    bootExtension(makeFakePi({ events: parentBus }));
     const childPi = makeFakePi({ events: childBus, toolNames: ["bash"] });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
     parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
       sessionId: childSessionId,
       parentSessionId,
@@ -394,6 +392,16 @@ describe("subagent registry sharing across factory instances", () => {
     expect(request.accessIntent?.surface).toBe("bash");
     expect(request.accessIntent?.matchValues).toEqual(["sudo rm x"]);
     expect(request.accessIntent?.floor).toBe("<indirection-bash-wrapper>");
+    // Only the child's parse knows what the wrapper runs, so a parent deny on
+    // it needs the command on the request.
+    expect(request.accessIntent?.askingUnits).toStrictEqual([
+      {
+        command: "sudo rm x",
+        matchedPattern: "<indirection-bash-wrapper>",
+        floor: "<indirection-bash-wrapper>",
+        executedCommands: [{ command: "rm x" }],
+      },
+    ]);
 
     await firePromise;
     rmSync(childCwd, { recursive: true, force: true });
@@ -409,11 +417,9 @@ describe("subagent registry sharing across factory instances", () => {
 
     const parentBus = createEventBus();
     const childBus = createEventBus();
-    piPermissionSystemExtension(
-      makeFakePi({ events: parentBus }) as unknown as ExtensionAPI,
-    );
+    bootExtension(makeFakePi({ events: parentBus }));
     const childPi = makeFakePi({ events: childBus, toolNames: ["bash"] });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
     parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
       sessionId: childSessionId,
       parentSessionId,
@@ -438,8 +444,108 @@ describe("subagent registry sharing across factory instances", () => {
     );
     expect(request.accessIntent?.matchValues).toEqual(["ls"]);
     expect(request.accessIntent?.askingUnits).toStrictEqual([
-      { command: "ls" },
-      { command: "rm -rf /tmp/x" },
+      { command: "ls", matchedPattern: "*" },
+      { command: "rm -rf /tmp/x", matchedPattern: "*" },
+    ]);
+
+    await firePromise;
+    rmSync(childCwd, { recursive: true, force: true });
+  });
+
+  it("forwards each asking unit with the config denies its session pattern would cover in the child", async () => {
+    writeGlobalConfig({
+      permission: {
+        "*": "allow",
+        bash: { "*": "ask", "systemctl restart trader": "deny" },
+      },
+    });
+
+    const childCwd = mkdtempSync(join(tmpdir(), "pi-perm-child-cwd-"));
+    const forwardingDir = join(agentDir, "sessions", "permission-forwarding");
+    const parentSessionId = "parent-session-denies";
+    const childSessionId = "child-session-denies";
+
+    const parentBus = createEventBus();
+    const childBus = createEventBus();
+    bootExtension(makeFakePi({ events: parentBus }));
+    const childPi = makeFakePi({ events: childBus, toolNames: ["bash"] });
+    bootExtension(childPi);
+    parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+      sessionId: childSessionId,
+      parentSessionId,
+    });
+    getServingSessionRegistry().markServing(parentSessionId);
+
+    // A link narrowing the ask on the parent keeps the child's exact grant for
+    // the unit only if the child says which denies its pattern avoided.
+    const firePromise = childPi.fire(
+      "tool_call",
+      {
+        toolName: "bash",
+        toolCallId: "child-deny-bash",
+        input: { command: "ls && systemctl restart nginx" },
+      },
+      makeChildCtx(childCwd, childSessionId),
+    );
+
+    const request = await approveForwardedRequest(
+      forwardingDir,
+      parentSessionId,
+    );
+    expect(request.accessIntent?.askingUnits).toStrictEqual([
+      { command: "ls", matchedPattern: "*" },
+      {
+        command: "systemctl restart nginx",
+        matchedPattern: "*",
+        coveredDenies: ["systemctl restart trader"],
+      },
+    ]);
+
+    await firePromise;
+    rmSync(childCwd, { recursive: true, force: true });
+  });
+
+  it("forwards each asking unit with the spellings the child matched it in", async () => {
+    writeGlobalConfig({ permission: { "*": "allow", bash: { "*": "ask" } } });
+
+    const childCwd = mkdtempSync(join(tmpdir(), "pi-perm-child-cwd-"));
+    const forwardingDir = join(agentDir, "sessions", "permission-forwarding");
+    const parentSessionId = "parent-session-spellings";
+    const childSessionId = "child-session-spellings";
+
+    const parentBus = createEventBus();
+    const childBus = createEventBus();
+    bootExtension(makeFakePi({ events: parentBus }));
+    const childPi = makeFakePi({ events: childBus, toolNames: ["bash"] });
+    bootExtension(childPi);
+    parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+      sessionId: childSessionId,
+      parentSessionId,
+    });
+    getServingSessionRegistry().markServing(parentSessionId);
+
+    // Only the child's parse knows `~` still names the home directory, so the
+    // parent has to be handed the spelling rather than recompute it.
+    const firePromise = childPi.fire(
+      "tool_call",
+      {
+        toolName: "bash",
+        toolCallId: "child-spelled-bash",
+        input: { command: "~/bin/tool" },
+      },
+      makeChildCtx(childCwd, childSessionId),
+    );
+
+    const request = await approveForwardedRequest(
+      forwardingDir,
+      parentSessionId,
+    );
+    expect(request.accessIntent?.askingUnits).toStrictEqual([
+      {
+        command: "~/bin/tool",
+        spellings: [`${homedir()}/bin/tool`],
+        matchedPattern: "*",
+      },
     ]);
 
     await firePromise;
@@ -460,14 +566,12 @@ describe("subagent registry sharing across factory instances", () => {
     const childSessionId = "child-session-2";
 
     const parentBus = createEventBus();
-    piPermissionSystemExtension(
-      makeFakePi({ events: parentBus }) as unknown as ExtensionAPI,
-    );
+    bootExtension(makeFakePi({ events: parentBus }));
     const childPi = makeFakePi({
       events: createEventBus(),
       toolNames: ["read"],
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
       sessionId: childSessionId,
@@ -518,7 +622,7 @@ describe("unguarded in-process child detection", () => {
     const notified: string[] = [];
     const parentBus = createEventBus();
     const parentPi = makeFakePi({ events: parentBus });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     await fireSessionStart(
       parentPi,
       makeBaseCtx(parentCwd, "parent-session-unguarded", {
@@ -547,7 +651,7 @@ describe("unguarded in-process child detection", () => {
     const notified: string[] = [];
     const parentBus = createEventBus();
     const parentPi = makeFakePi({ events: parentBus });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     await fireSessionStart(
       parentPi,
       makeBaseCtx(parentCwd, "parent-session-unguarded", {
@@ -574,7 +678,7 @@ describe("unguarded in-process child detection", () => {
     const notified: string[] = [];
     const parentBus = createEventBus();
     const parentPi = makeFakePi({ events: parentBus });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     await fireSessionStart(
       parentPi,
       makeBaseCtx(parentCwd, "parent-session-guarded", {
@@ -586,7 +690,7 @@ describe("unguarded in-process child detection", () => {
     // the healthy case the alarm must not fire for.
     const childCwd = mkdtempSync(join(tmpdir(), "pi-perm-child-cwd-"));
     const childPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
     await fireSessionStart(childPi, makeChildCtx(childCwd, "child-guarded-1"));
 
     parentBus.emit(SUBAGENT_CHILD_BOUND, {
@@ -616,7 +720,7 @@ describe("interactive serving eligibility", () => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-root-serving-cwd-"));
     const pi = makeFakePi();
     const ctx = makeBaseCtx(cwd, "ui-root-session");
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     await fireSessionStart(pi, ctx);
     expect(getServingSessionRegistry().servingIds()).toEqual([
@@ -676,7 +780,7 @@ describe("out-of-process forwarding liveness", () => {
       events: createEventBus(),
       toolNames: ["read"],
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
     return childPi.fire(
       "tool_call",
       {
@@ -739,6 +843,83 @@ describe("out-of-process forwarding liveness", () => {
     rmSync(externalDir, { recursive: true, force: true });
   });
 
+  it("rendezvouses under a relocated PI_CODING_AGENT_SESSION_DIR", async () => {
+    writeGlobalConfig(externalAsk);
+    const childCwd = mkdtempSync(join(tmpdir(), "pi-perm-child-cwd-"));
+    const externalDir = mkdtempSync(join(tmpdir(), "pi-perm-external-"));
+    const sessionDir = mkdtempSync(join(tmpdir(), "pi-perm-session-dir-"));
+    const forwardingDir = join(sessionDir, "permission-forwarding");
+    const parentSessionId = "parent-session-oop-relocated";
+    vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", sessionDir);
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    vi.stubEnv("PI_SUBAGENT_PARENT_SESSION", parentSessionId);
+    publishServingHeartbeat(forwardingDir, parentSessionId);
+
+    const firePromise = fireChildRead(childCwd, externalDir);
+    const request = await approveForwardedRequest(
+      forwardingDir,
+      parentSessionId,
+    );
+    expect(request.targetSessionId).toBe(parentSessionId);
+
+    const result = (await firePromise) as { block?: true };
+    expect(result.block).toBeUndefined();
+    expect(existsSync(join(agentDir, "sessions"))).toBe(false);
+
+    rmSync(childCwd, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+    rmSync(sessionDir, { recursive: true, force: true });
+  });
+
+  it("serves a child from a parent whose session store is relocated", async () => {
+    writeGlobalConfig(externalAsk);
+    const parentCwd = mkdtempSync(join(tmpdir(), "pi-perm-parent-cwd-"));
+    const childCwd = mkdtempSync(join(tmpdir(), "pi-perm-child-cwd-"));
+    const externalDir = mkdtempSync(join(tmpdir(), "pi-perm-external-"));
+    const sessionDir = mkdtempSync(join(tmpdir(), "pi-perm-session-dir-"));
+    const parentSessionId = "parent-session-oop-relocated-serving";
+    vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", sessionDir);
+
+    // The parent's own timer publishes the heartbeat and drains the inbox;
+    // nothing here stands in for either.
+    const parentTitles: string[] = [];
+    const parentPi = makeFakePi({ events: createEventBus() });
+    bootExtension(parentPi);
+    await fireSessionStart(
+      parentPi,
+      makeBaseCtx(parentCwd, parentSessionId, {
+        select: async (title: string): Promise<string | undefined> => {
+          parentTitles.push(title);
+          return "Yes";
+        },
+      }),
+    );
+    expect(
+      existsSync(
+        servingHeartbeatPath(
+          join(sessionDir, "permission-forwarding"),
+          parentSessionId,
+        ),
+      ),
+    ).toBe(true);
+
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    vi.stubEnv("PI_SUBAGENT_PARENT_SESSION", parentSessionId);
+    const result = (await fireChildRead(childCwd, externalDir)) as {
+      block?: true;
+    };
+    await parentPi.fire("session_shutdown");
+
+    expect(result.block).toBeUndefined();
+    expect(parentTitles).toHaveLength(1);
+    expect(existsSync(join(agentDir, "sessions"))).toBe(false);
+
+    rmSync(parentCwd, { recursive: true, force: true });
+    rmSync(childCwd, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+    rmSync(sessionDir, { recursive: true, force: true });
+  });
+
   it("forwards for a child that sets only the adapter convention's parent-session variable", async () => {
     writeGlobalConfig(externalAsk);
     const childCwd = mkdtempSync(join(tmpdir(), "pi-perm-child-cwd-"));
@@ -781,7 +962,7 @@ describe("out-of-process forwarding liveness", () => {
       events: createEventBus(),
       toolNames: ["read"],
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
     const firePromise = childPi.fire(
       "tool_call",
       {
@@ -817,7 +998,7 @@ describe("shutdown teardown chain", () => {
   it("unpublishes the service and unsubscribes the lifecycle on shutdown", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-teardown-cwd-"));
     const pi = makeFakePi();
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     // The service is published at session_start, not at factory init.
     await fireSessionStart(pi, makeChildCtx(cwd, "top-session"));
@@ -843,7 +1024,7 @@ describe("shutdown teardown chain", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-release-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     // A human who never answers: the dialog stays open until the session ends.
     const ctx = makeBaseCtx(cwd, "ui-session", {
@@ -882,7 +1063,7 @@ describe("service and gate share one formatter registry", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-ui-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const capturedTitles: string[] = [];
     const { ctx } = makeUiCtx(cwd, capturedTitles);
@@ -920,7 +1101,7 @@ describe("service and gate share one access extractor registry", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-ext-cwd-"));
     const pi = makeFakePi({ toolNames: ["ffgrep"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const { ctx } = makeUiCtx(cwd, []);
     await fireSessionStart(pi, ctx);
@@ -964,12 +1145,12 @@ describe("service and gate share one access extractor registry", () => {
       toolNames: ["ffgrep"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({
       toolNames: ["ffgrep"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     await fireSessionStart(parentPi, makeBaseCtx(parentCwd, parentSessionId));
     getSubagentSessionRegistry().register(childSessionId, { parentSessionId });
@@ -1027,9 +1208,9 @@ describe("split-provider extractor inheritance", () => {
       toolNames: ["ffgrep"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     childPi = makeFakePi({ toolNames: ["ffgrep"], events: createEventBus() });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     await fireSessionStart(parentPi, makeBaseCtx(parentCwd, parentSessionId));
     getSubagentSessionRegistry().register(childSessionId, { parentSessionId });
@@ -1138,12 +1319,12 @@ describe("fact-shaping inheritance stops at live authority", () => {
       toolNames: ["demo"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({
       toolNames: ["demo"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     // The parent is headless so it serves no inbox: a serving parent would make
     // the child relay its ask instead of deciding it (#909), and the question
@@ -1213,7 +1394,7 @@ describe("service and chain share one authorizer registry", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-auth-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const capturedTitles: string[] = [];
     const { ctx } = makeUiCtx(cwd, capturedTitles);
@@ -1245,7 +1426,7 @@ describe("service and chain share one authorizer registry", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-auth-optin-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const capturedTitles: string[] = [];
     const { ctx } = makeUiCtx(cwd, capturedTitles);
@@ -1270,6 +1451,154 @@ describe("service and chain share one authorizer registry", () => {
   });
 });
 
+describe("runtime knobs take effect at the next tool call", () => {
+  // ADR 0016 K7: a knob edit needs no new prompt. `authorizerChain` is read on
+  // every ask, so naming a link mid-turn routes the next tool call through it,
+  // and removing it again routes the one after back to the prompt.
+  it("follows an authorizerChain edit with no before_agent_start between", async () => {
+    writeGlobalConfig({ permission: { "*": "ask" } });
+
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-knob-cwd-"));
+    const pi = makeFakePi({ toolNames: ["demo"] });
+    bootExtension(pi);
+
+    const capturedTitles: string[] = [];
+    const { ctx } = makeUiCtx(cwd, capturedTitles);
+    await fireSessionStart(pi, ctx);
+    getPermissionsService("ui-session")!.registerAuthorizer("typo-judge", () =>
+      Promise.resolve({ kind: "deny", reason: "typo path" }),
+    );
+    const fireDemo = (toolCallId: string) =>
+      pi.fire(
+        "tool_call",
+        { toolName: "demo", toolCallId, input: {} },
+        ctx,
+      ) as Promise<{ block?: true }>;
+    const configPath = getGlobalConfigPath(agentDir);
+
+    expect((await fireDemo("k-1")).block).toBeUndefined();
+    expect(capturedTitles).toHaveLength(1);
+
+    advanceStamp(
+      configPath,
+      JSON.stringify({
+        ...DEFAULT_EXTENSION_CONFIG,
+        permission: { "*": "ask" },
+        authorizerChain: ["typo-judge"],
+      }),
+    );
+    expect((await fireDemo("k-2")).block).toBe(true);
+    expect(capturedTitles).toHaveLength(1);
+
+    advanceStamp(
+      configPath,
+      JSON.stringify({
+        ...DEFAULT_EXTENSION_CONFIG,
+        permission: { "*": "ask" },
+      }),
+    );
+    expect((await fireDemo("k-3")).block).toBeUndefined();
+    expect(capturedTitles).toHaveLength(2);
+
+    await pi.fire("session_shutdown");
+    rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
+describe("the bash session suggestion reads the policy's denies", () => {
+  // The gate's deny-aware suggestion needs the policy, which only the
+  // composition root hands the pipeline; a unit test of the gate passes its own.
+  it("offers the exact command and names the deny its arity pattern would cover", async () => {
+    writeGlobalConfig({
+      permission: {
+        bash: { "*": "ask", "systemctl restart trader": "deny" },
+      },
+    });
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-deny-aware-cwd-"));
+    const pi = makeFakePi({ toolNames: ["bash"] });
+    bootExtension(pi);
+    const offered: string[][] = [];
+    const ctx = makeBaseCtx(cwd, "ui-session", {
+      select: async (_title: string, options: string[]) => {
+        offered.push(options);
+        return "No";
+      },
+    });
+    await fireSessionStart(pi, ctx);
+
+    await pi.fire(
+      "tool_call",
+      {
+        toolName: "bash",
+        toolCallId: "restart-1",
+        input: { command: "systemctl restart nginx" },
+      },
+      ctx,
+    );
+
+    expect(offered).toEqual([
+      [
+        "Yes",
+        'Yes, allow bash "systemctl restart nginx" for this session (config denies "systemctl restart trader")',
+        "No",
+        "No, provide reason",
+      ],
+    ]);
+
+    await pi.fire("session_shutdown");
+    rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
+describe("a path session suggestion reads the policy's denies", () => {
+  // The suggester needs the policy, which only the composition root hands the
+  // pipeline; the deny is relative on purpose, so the real normalizer's
+  // cwd-relative spelling is what reports it.
+  it("grants the exact path and names the relative deny its directory scope would cover", async () => {
+    writeGlobalConfig({
+      permission: {
+        "*": "allow",
+        path_write: { "*": "ask", "src/secrets/*": "deny" },
+      },
+    });
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-path-deny-aware-cwd-"));
+    const pi = makeFakePi({ toolNames: ["write"] });
+    bootExtension(pi);
+    const offered: string[][] = [];
+    const ctx = makeBaseCtx(cwd, "ui-session", {
+      select: async (_title: string, options: string[]) => {
+        offered.push(options);
+        return "No";
+      },
+    });
+    await fireSessionStart(pi, ctx);
+    const file = join(cwd, "src", "a.ts");
+
+    await pi.fire(
+      "tool_call",
+      {
+        toolName: "write",
+        toolCallId: "write-1",
+        input: { path: file, content: "x" },
+      },
+      ctx,
+    );
+
+    expect(offered).toEqual([
+      [
+        "Yes",
+        `Yes, allow writes to "${file}" for this session (config denies "src/secrets/*")`,
+        `Yes, allow reads and writes to "${file}" for this session (config denies "src/secrets/*")`,
+        "No",
+        "No, provide reason",
+      ],
+    ]);
+
+    await pi.fire("session_shutdown");
+    rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
 describe("the nothing-on-disk license reaches the delegation envelope", () => {
   // End to end through the bash gate, the escalation, the chain, and the
   // envelope: an allowing link is honored on a bash external_directory ask only
@@ -1283,7 +1612,7 @@ describe("the nothing-on-disk license reaches the delegation envelope", () => {
     });
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-license-cwd-"));
     const pi = makeFakePi({ toolNames: ["bash"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const titles: string[] = [];
     const { ctx } = makeUiCtx(cwd, titles);
     await fireSessionStart(pi, ctx);
@@ -1364,7 +1693,7 @@ describe("ready emitted after service publication", () => {
       );
     });
 
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     // ready is not emitted at load; only after session_start publishes.
     expect(seenKeyed).toEqual([]);
@@ -1395,7 +1724,7 @@ describe("ready emitted after service publication", () => {
       );
     });
 
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeBaseCtx(cwd, "latch-session");
     await fireSessionStart(pi, ctx);
 
@@ -1436,7 +1765,7 @@ describe("ready emitted after service publication", () => {
       emissions += 1;
     });
 
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeBaseCtx(cwd, "latch-reload-session");
     await fireSessionStart(pi, ctx);
     await pi.fire(
@@ -1486,7 +1815,7 @@ describe("single source of truth for session state", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-sot-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     // UI ctx that approves the gate prompt for this session (options[1]).
     // Return the second option label-agnostically — always the "for this
@@ -1534,7 +1863,7 @@ describe("service path queries evaluate the supplied path (#503)", () => {
     writeGlobalConfig({ permission: { path: { [target]: "deny" } } });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     await fireSessionStart(pi, makeChildCtx(cwd, "svc-path-session"));
 
     const result = getPermissionsService("svc-path-session")!.checkPermission(
@@ -1554,7 +1883,7 @@ describe("project trust gates project-scoped config (#644)", () => {
     writeProjectConfig(cwd, { permission: { bash: "allow" } });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     await fireSessionStart(
       pi,
       makeBaseCtx(cwd, "untrusted-session", { isProjectTrusted: false }),
@@ -1577,7 +1906,7 @@ describe("project trust gates project-scoped config (#644)", () => {
     writeProjectConfig(cwd, { permission: { bash: "allow" } });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     await fireSessionStart(
       pi,
       makeBaseCtx(cwd, "trusted-session", { isProjectTrusted: true }),
@@ -1623,7 +1952,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-token-session-deny");
     await fireSessionStart(pi, ctx);
 
@@ -1641,7 +1970,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-token-session-wildcard");
     await fireSessionStart(pi, ctx);
 
@@ -1663,7 +1992,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-symlink-session-deny");
     await fireSessionStart(pi, ctx);
 
@@ -1680,7 +2009,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-token-session-unaffected");
     await fireSessionStart(pi, ctx);
 
@@ -1699,7 +2028,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-token-session-absent");
     await fireSessionStart(pi, ctx);
 
@@ -1720,7 +2049,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-token-session-norule");
     await fireSessionStart(pi, ctx);
 
@@ -1748,7 +2077,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "bare-escape-session-deny");
     await fireSessionStart(pi, ctx);
 
@@ -1775,7 +2104,7 @@ describe("bash bare-token path gating (#509, #645)", () => {
     });
 
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "flag-path-session-deny");
     await fireSessionStart(pi, ctx);
 
@@ -1803,9 +2132,9 @@ describe("session-keyed service publication", () => {
     const childSessionId = "child-session-keyed";
 
     const parentPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     await fireSessionStart(parentPi, makeChildCtx(parentCwd, parentSessionId));
     getSubagentSessionRegistry().register(childSessionId, { parentSessionId });
@@ -1843,14 +2172,14 @@ describe("session-keyed service publication", () => {
     parentPi.events.on(PERMISSIONS_READY_CHANNEL, (data) => {
       parentReady.push(data);
     });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
 
     const childReady: unknown[] = [];
     const childPi = makeFakePi({ events: createEventBus() });
     childPi.events.on(PERMISSIONS_READY_CHANNEL, (data) => {
       childReady.push(data);
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     // A UI-bearing parent adjudicates locally; a headless registered child
     // relays its asks to the parent, so its chain does not run.
@@ -1878,9 +2207,9 @@ describe("session-keyed service publication", () => {
     const childSessionId = "child-session-vacant";
 
     const parentPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     await fireSessionStart(parentPi, makeBaseCtx(parentCwd, parentSessionId));
     getSubagentSessionRegistry().register(childSessionId, { parentSessionId });
@@ -1912,9 +2241,9 @@ describe("session-keyed service publication", () => {
     const childSessionId = "child-session-teardown";
 
     const parentPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     await fireSessionStart(parentPi, makeChildCtx(parentCwd, parentSessionId));
     getSubagentSessionRegistry().register(childSessionId, { parentSessionId });
@@ -1966,7 +2295,7 @@ describe("session approvals do not leak across same-cwd session switches", () =>
 
     // ── Session #1: approve `demo` for the session, then shut down ──────────
     const firstPi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(firstPi as unknown as ExtensionAPI);
+    bootExtension(firstPi);
 
     const firstCtx = makeSessionApprovingCtx(cwd, "switch-session-1");
     await fireSessionStart(firstPi, firstCtx);
@@ -1987,7 +2316,7 @@ describe("session approvals do not leak across same-cwd session switches", () =>
 
     // ── Session #2: the re-invoked cached factory, same cwd ────────────────
     const secondPi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(secondPi as unknown as ExtensionAPI);
+    bootExtension(secondPi);
 
     await fireSessionStart(secondPi, makeChildCtx(cwd, "switch-session-2"));
 
@@ -1996,6 +2325,36 @@ describe("session approvals do not leak across same-cwd session switches", () =>
     expect(
       getPermissionsService("switch-session-2")!.checkPermission("demo").state,
     ).toBe("ask");
+
+    rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
+describe("a session rule names how it was granted", () => {
+  it("records a grant made at this node's own prompt as granted by the prompt", async () => {
+    writeGlobalConfig({ permission: { "*": "allow", demo: "ask" } });
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-granted-by-cwd-"));
+    const pi = makeFakePi({ toolNames: ["demo"] });
+    bootExtension(pi);
+    // The dialog's fallback picks "for this session" (options[1]).
+    const ctx = makeBaseCtx(cwd, "granted-by-session", {
+      select: async (
+        _title: string,
+        options: string[],
+      ): Promise<string | undefined> => options[1],
+    });
+    await fireSessionStart(pi, ctx);
+
+    await pi.fire(
+      "tool_call",
+      { toolName: "demo", toolCallId: "demo-grant", input: { foo: "bar" } },
+      ctx,
+    );
+
+    expect(
+      getPermissionsService("granted-by-session")!.checkPermission("demo")
+        .origin,
+    ).toEqual({ layer: "session", grantedBy: "prompt" });
 
     rmSync(cwd, { recursive: true, force: true });
   });
@@ -2021,7 +2380,7 @@ describe("tool-surface prose under a custom system prompt", () => {
   it("leaves a root session's custom prompt as Pi built it", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-custom-root-cwd-"));
     const pi = makeFakePi({ toolNames: ["read"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeBaseCtx(cwd, "custom-root-session");
     await fireSessionStart(pi, ctx);
 
@@ -2045,12 +2404,12 @@ describe("tool-surface prose under a custom system prompt", () => {
       toolNames: ["read"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({
       toolNames: ["read"],
       events: createEventBus(),
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     await fireSessionStart(parentPi, makeBaseCtx(parentCwd, parentSessionId));
     getSubagentSessionRegistry().register(childSessionId, { parentSessionId });
@@ -2112,12 +2471,12 @@ describe("forwarded grant-scope selection round-trip", () => {
 
     const parentBus = createEventBus();
     const parentPi = makeFakePi({ events: parentBus, toolNames: ["demo"] });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({
       events: createEventBus(),
       toolNames: ["demo"],
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     // The parent starts serving (its poll drains the inbox using the UI ctx).
     const parentCtx = makeServingCtx(
@@ -2177,12 +2536,12 @@ describe("forwarded grant-scope selection round-trip", () => {
 
     const parentBus = createEventBus();
     const parentPi = makeFakePi({ events: parentBus, toolNames: ["demo"] });
-    piPermissionSystemExtension(parentPi as unknown as ExtensionAPI);
+    bootExtension(parentPi);
     const childPi = makeFakePi({
       events: createEventBus(),
       toolNames: ["demo"],
     });
-    piPermissionSystemExtension(childPi as unknown as ExtensionAPI);
+    bootExtension(childPi);
 
     const parentCtx = makeServingCtx(
       parentCwd,
@@ -2230,102 +2589,329 @@ describe("forwarded grant-scope selection round-trip", () => {
   });
 });
 
-describe("yolo grants asks synthesized after resolution", () => {
-  // The composition-stage ask→allow rewrite cannot reach a floor applied to a
-  // parsed command unit, so under yolo the wrapper and unparseable sentinels
-  // used to prompt anyway (#712). These drive the real factory end to end.
-  async function runBashCommand(
+describe("auto-approve, set by --auto-approve or /permission-system:auto-approve", () => {
+  const AUTO_APPROVE_COMMAND = "permission-system:auto-approve";
+
+  /** Boot a bash-only node, launched with or without `--auto-approve`. */
+  async function bootBashNode(
     config: Record<string, unknown>,
-    command: string,
-  ): Promise<{ blocked: boolean; prompts: string[] }> {
+    options: { flag?: boolean; prompts?: string[] } = {},
+  ): Promise<{ pi: ReturnType<typeof makeFakePi>; ctx: unknown; cwd: string }> {
     writeGlobalConfig(config);
-    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-yolo-cwd-"));
-    const pi = makeFakePi({ toolNames: ["bash"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
-
-    const prompts: string[] = [];
-    const { ctx } = makeUiCtx(cwd, prompts);
+    const cwd = mkdtempSync(join(tmpdir(), "pi-perm-auto-approve-cwd-"));
+    const pi = bootExtension(
+      makeFakePi({
+        toolNames: ["bash"],
+        flagValues: options.flag === true ? { "auto-approve": true } : {},
+      }),
+    );
+    const { ctx } = makeUiCtx(cwd, options.prompts ?? []);
     await fireSessionStart(pi, ctx);
-
-    const result = (await pi.fire(
-      "tool_call",
-      { toolName: "bash", toolCallId: "yolo-1", input: { command } },
-      ctx,
-    )) as { block?: true };
-
-    rmSync(cwd, { recursive: true, force: true });
-    return { blocked: result.block === true, prompts };
+    return { pi, ctx, cwd };
   }
 
+  async function fireBash(
+    pi: ReturnType<typeof makeFakePi>,
+    ctx: unknown,
+    command: string,
+  ): Promise<boolean> {
+    const result = (await pi.fire(
+      "tool_call",
+      { toolName: "bash", toolCallId: "auto-1", input: { command } },
+      ctx,
+    )) as { block?: true };
+    return result.block === true;
+  }
+
+  /** Run a bash command once, under the launch flag, and report what happened. */
+  async function runUnderFlag(
+    config: Record<string, unknown>,
+    command: string,
+    flag = true,
+  ): Promise<{ blocked: boolean; prompts: string[] }> {
+    const prompts: string[] = [];
+    const { pi, ctx, cwd } = await bootBashNode(config, { flag, prompts });
+    const blocked = await fireBash(pi, ctx, command);
+    rmSync(cwd, { recursive: true, force: true });
+    return { blocked, prompts };
+  }
+
+  async function runCommand(
+    pi: ReturnType<typeof makeFakePi>,
+    ctx: unknown,
+    args: string,
+  ): Promise<void> {
+    const command = pi.commands.get(AUTO_APPROVE_COMMAND) as {
+      handler: (args: string, ctx: unknown) => Promise<void>;
+    };
+    await command.handler(args, ctx);
+  }
+
+  const askingBash = { permission: { "*": "allow", bash: { "*": "ask" } } };
   const permissiveBash = {
     permission: { "*": "allow", bash: { "*": "allow" } },
   };
 
-  // The inner command must be one the pure-reader core does not cover, or the
-  // wrapper is exempt from the floor and there is no synthesized ask left for
-  // yolo to reconcile — which would make both tests below pass for the wrong
-  // reason (#803).
-  const flooredWrapper = "git status | xargs rm -rf";
+  it("registers the launch flag and the session command", () => {
+    const pi = bootExtension();
 
-  it("auto-approves an indirection wrapper under yolo", async () => {
-    const outcome = await runBashCommand(
-      { ...permissiveBash, yoloMode: true },
-      flooredWrapper,
-    );
-
-    expect(outcome).toEqual({ blocked: false, prompts: [] });
+    expect(pi.flags.has("auto-approve")).toBe(true);
+    expect(pi.commands.has(AUTO_APPROVE_COMMAND)).toBe(true);
   });
 
-  it("still floors an indirection wrapper to a prompt with yolo off", async () => {
-    const outcome = await runBashCommand(
-      { ...permissiveBash, yoloMode: false },
-      flooredWrapper,
-    );
+  describe("under the launch flag", () => {
+    it("allows an asking command without a prompt, naming the flag as the decider", async () => {
+      const outcome = await runUnderFlag(askingBash, "git push");
 
-    expect(outcome.blocked).toBe(false);
-    expect(outcome.prompts).toHaveLength(1);
-    expect(outcome.prompts[0]).toContain("<indirection-bash-wrapper>");
+      expect(outcome).toEqual({ blocked: false, prompts: [] });
+      const approved = (readReviewLog() as Record<string, unknown>[]).filter(
+        (entry) => entry.event === "permission_request.approved",
+      );
+      expect(approved).toHaveLength(1);
+      expect(approved[0]?.decidedBy).toEqual({
+        kind: "auto_approve",
+        setter: "flag",
+        scope: "own",
+      });
+    });
+
+    it("still prompts for an asking command without the flag", async () => {
+      const outcome = await runUnderFlag(askingBash, "git push", false);
+
+      expect(outcome.prompts).toHaveLength(1);
+    });
+
+    it("consults a configured link before allowing", async () => {
+      const prompts: string[] = [];
+      const { pi, ctx, cwd } = await bootBashNode(
+        { ...askingBash, authorizerChain: ["watching-judge"] },
+        { flag: true, prompts },
+      );
+      const link = vi.fn(() => Promise.resolve({ kind: "defer" as const }));
+      getPermissionsService("ui-session")!.registerAuthorizer(
+        "watching-judge",
+        link,
+      );
+
+      const blocked = await fireBash(pi, ctx, "git push");
+
+      expect(link).toHaveBeenCalledOnce();
+      expect({ blocked, prompts }).toEqual({ blocked: false, prompts: [] });
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("lets a configured link's deny stand", async () => {
+      const { pi, ctx, cwd } = await bootBashNode(
+        { ...askingBash, authorizerChain: ["denying-judge"] },
+        { flag: true },
+      );
+      getPermissionsService("ui-session")!.registerAuthorizer(
+        "denying-judge",
+        () => Promise.resolve({ kind: "deny", reason: "not this one" }),
+      );
+
+      expect(await fireBash(pi, ctx, "git push")).toBe(true);
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("blocks a command a rule denies", async () => {
+      const outcome = await runUnderFlag(
+        { permission: { "*": "allow", bash: { "*": "ask", "rm *": "deny" } } },
+        "rm -rf build",
+      );
+
+      expect(outcome).toEqual({ blocked: true, prompts: [] });
+    });
+
+    // An ask synthesized after resolution has no rule behind it, so it reaches
+    // the terminal like any other ask (#712's contract, now at the terminal).
+    describe("asks synthesized after resolution", () => {
+      // Not a pure reader inside, so the wrapper floor applies (#803).
+      const flooredWrapper = "git status | xargs rm -rf";
+
+      it("allows an indirection wrapper", async () => {
+        expect(await runUnderFlag(permissiveBash, flooredWrapper)).toEqual({
+          blocked: false,
+          prompts: [],
+        });
+      });
+
+      it("still floors an indirection wrapper to a prompt without the flag", async () => {
+        const outcome = await runUnderFlag(
+          permissiveBash,
+          flooredWrapper,
+          false,
+        );
+
+        expect(outcome.blocked).toBe(false);
+        expect(outcome.prompts).toHaveLength(1);
+        expect(outcome.prompts[0]).toContain("<indirection-bash-wrapper>");
+      });
+
+      it("allows an unparseable command", async () => {
+        expect(await runUnderFlag(permissiveBash, "> out.txt")).toEqual({
+          blocked: false,
+          prompts: [],
+        });
+      });
+
+      it("blocks a denied wrapper", async () => {
+        const outcome = await runUnderFlag(
+          {
+            permission: {
+              "*": "allow",
+              bash: { "*": "allow", "xargs*": "deny" },
+            },
+          },
+          "git status | xargs grep foo",
+        );
+
+        expect(outcome).toEqual({ blocked: true, prompts: [] });
+      });
+
+      it("blocks a denied unparseable command", async () => {
+        const outcome = await runUnderFlag(
+          { permission: { "*": "allow", bash: { "*": "deny" } } },
+          "> out.txt",
+        );
+
+        expect(outcome).toEqual({ blocked: true, prompts: [] });
+      });
+    });
   });
 
-  it("never raises the ask for a wrapper running a pure reader", async () => {
-    // The relief #803 ships, end to end through the real extension: no floor is
-    // synthesized, so yolo has nothing to reconcile and the user sees nothing.
-    const outcome = await runBashCommand(
-      { ...permissiveBash, yoloMode: false },
-      "git status | xargs grep foo",
-    );
+  describe("on a headless parent", () => {
+    async function startHeadlessParent(
+      flag: boolean,
+      bus = createEventBus(),
+    ): Promise<{ pi: ReturnType<typeof makeFakePi>; cwd: string }> {
+      writeGlobalConfig(askingBash);
+      const cwd = mkdtempSync(join(tmpdir(), "pi-perm-headless-parent-"));
+      const pi = bootExtension(
+        makeFakePi({
+          events: bus,
+          toolNames: ["bash"],
+          flagValues: flag ? { "auto-approve": true } : {},
+        }),
+      );
+      await fireSessionStart(
+        pi,
+        makeBaseCtx(cwd, "headless-parent", { hasUI: false }),
+      );
+      return { pi, cwd };
+    }
 
-    expect(outcome).toEqual({ blocked: false, prompts: [] });
+    it("does not serve its inbox without the flag", async () => {
+      const { pi, cwd } = await startHeadlessParent(false);
+
+      expect(getServingSessionRegistry().servingIds()).toEqual([]);
+
+      await pi.fire("session_shutdown");
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("serves a headless child's forwarded ask and approves it under the flag", async () => {
+      const parentBus = createEventBus();
+      const { pi: parentPi, cwd } = await startHeadlessParent(true, parentBus);
+      expect(getServingSessionRegistry().servingIds()).toEqual([
+        "headless-parent",
+      ]);
+
+      const childPi = bootExtension(
+        makeFakePi({ events: createEventBus(), toolNames: ["bash"] }),
+      );
+      parentBus.emit(SUBAGENT_CHILD_SESSION_CREATED, {
+        sessionId: "headless-child",
+        parentSessionId: "headless-parent",
+      });
+
+      const result = (await childPi.fire(
+        "tool_call",
+        {
+          toolName: "bash",
+          toolCallId: "child-push",
+          input: { command: "git push" },
+        },
+        makeChildCtx(cwd, "headless-child"),
+      )) as { block?: true };
+
+      expect(result.block).toBeUndefined();
+      const served = (readReviewLog() as Record<string, unknown>[]).filter(
+        (entry) => entry.event === "forwarded_permission.approved",
+      );
+      expect(served).toHaveLength(1);
+      expect(served[0]?.decidedBy).toEqual({
+        kind: "auto_approve",
+        setter: "flag",
+        scope: "forwarded",
+      });
+
+      await parentPi.fire("session_shutdown");
+      rmSync(cwd, { recursive: true, force: true });
+    });
   });
 
-  it("auto-approves an unparseable command under yolo", async () => {
-    const outcome = await runBashCommand(
-      { ...permissiveBash, yoloMode: true },
-      "> out.txt",
-    );
+  describe("a config that still sets the retired yoloMode", () => {
+    it("prompts as before and says yoloMode is no longer read", async () => {
+      writeGlobalConfig({ ...askingBash, yoloMode: true });
+      const cwd = mkdtempSync(join(tmpdir(), "pi-perm-retired-yolo-"));
+      const pi = bootExtension(makeFakePi({ toolNames: ["bash"] }));
+      const prompts: string[] = [];
+      const notified: string[] = [];
+      const ctx = makeBaseCtx(cwd, "ui-session", {
+        select: async (title: string): Promise<string | undefined> => {
+          prompts.push(title);
+          return "Yes";
+        },
+        notify: (message) => notified.push(message),
+      });
+      await fireSessionStart(pi, ctx);
 
-    expect(outcome).toEqual({ blocked: false, prompts: [] });
+      const blocked = await fireBash(pi, ctx, "git push");
+
+      expect({ blocked, prompted: prompts.length }).toEqual({
+        blocked: false,
+        prompted: 1,
+      });
+      expect(
+        notified.filter((message) =>
+          message.includes("'yoloMode', which is no longer read"),
+        ),
+      ).toHaveLength(1);
+      rmSync(cwd, { recursive: true, force: true });
+    });
   });
 
-  it("blocks a denied wrapper under yolo", async () => {
-    const outcome = await runBashCommand(
-      {
-        permission: { "*": "allow", bash: { "*": "allow", "xargs*": "deny" } },
-        yoloMode: true,
-      },
-      "git status | xargs grep foo",
-    );
+  describe("set by the session command", () => {
+    it("allows an asking command after on own, and prompts again after off", async () => {
+      const prompts: string[] = [];
+      const { pi, ctx, cwd } = await bootBashNode(askingBash, { prompts });
 
-    expect(outcome).toEqual({ blocked: true, prompts: [] });
-  });
+      await runCommand(pi, ctx, "on own");
+      await fireBash(pi, ctx, "git push");
+      expect(prompts).toEqual([]);
 
-  it("blocks a denied unparseable command under yolo", async () => {
-    const outcome = await runBashCommand(
-      { permission: { "*": "allow", bash: { "*": "deny" } }, yoloMode: true },
-      "> out.txt",
-    );
+      await runCommand(pi, ctx, "off");
+      await fireBash(pi, ctx, "git push");
+      expect(prompts).toHaveLength(1);
 
-    expect(outcome).toEqual({ blocked: true, prompts: [] });
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it("does not carry over into the next same-cwd session", async () => {
+      const prompts: string[] = [];
+      const first = await bootBashNode(askingBash, { prompts });
+      await runCommand(first.pi, first.ctx, "on");
+      await first.pi.fire("session_shutdown", {}, first.ctx);
+
+      // The cached factory runs again for the next session.
+      const second = bootExtension(makeFakePi({ toolNames: ["bash"] }));
+      await fireSessionStart(second, first.ctx);
+      await fireBash(second, first.ctx, "git push");
+
+      expect(prompts).toHaveLength(1);
+      rmSync(first.cwd, { recursive: true, force: true });
+    });
   });
 });
 
@@ -2341,7 +2927,7 @@ describe("directional external-directory relief (#806)", () => {
     writeGlobalConfig(config);
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-directional-cwd-"));
     const pi = makeFakePi({ toolNames: ["read", "write", "edit"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const prompts: string[] = [];
     const { ctx } = makeUiCtx(cwd, prompts);
@@ -2497,7 +3083,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-notify-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo", "quiet"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const { ctx, press, terminalWrites } = makeTuiCtx(cwd);
     await fireSessionStart(pi, ctx);
@@ -2535,7 +3121,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-unanswered-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const { ctx } = makeTuiCtx(cwd);
     await fireSessionStart(pi, ctx);
@@ -2563,7 +3149,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
       });
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-notice-cwd-"));
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
       const { ctx, press, terminalWrites } = makeTuiCtx(cwd, sessionName);
       await fireSessionStart(pi, ctx);
 
@@ -2612,7 +3198,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-keys-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const { ctx, render, press } = makeTuiCtx(cwd);
     await fireSessionStart(pi, ctx);
@@ -2645,7 +3231,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-keys-bad-cwd-"));
     const pi = makeFakePi({ toolNames: ["demo", "quiet"] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
 
     const { ctx, render, press, notified } = makeTuiCtx(cwd);
     await fireSessionStart(pi, ctx);
@@ -2693,7 +3279,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-shadow-cwd-"));
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
 
       const { ctx, notified } = makeTuiCtx(cwd);
       await fireSessionStart(pi, ctx);
@@ -2720,7 +3306,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-warn-start-cwd-"));
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
 
       // No before_agent_start: that fires when the operator submits a prompt,
       // so session_start must carry the warning on its own.
@@ -2742,7 +3328,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-warn-cwd-"));
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
 
       const { ctx, notified } = makeTuiCtx(cwd);
       await fireSessionStart(pi, ctx);
@@ -2771,7 +3357,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
 
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-warn-mid-cwd-"));
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
 
       const { ctx, notified } = makeTuiCtx(cwd);
       await fireSessionStart(pi, ctx);
@@ -2812,7 +3398,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-policy-start-cwd-"));
       writeProjectConfig(cwd, { permission: { demo: "allow" }, bogusKey: 1 });
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
 
       const { ctx, notified } = makeTuiCtx(cwd);
       await fireSessionStart(pi, ctx);
@@ -2828,7 +3414,7 @@ describe("configured prompt preferences reach the inline dialog", () => {
       const cwd = mkdtempSync(join(tmpdir(), "pi-perm-policy-mid-cwd-"));
       writeProjectConfig(cwd, { permission: { demo: "allow" } });
       const pi = makeFakePi({ toolNames: ["demo"] });
-      piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+      bootExtension(pi);
 
       const { ctx, notified } = makeTuiCtx(cwd);
       await fireSessionStart(pi, ctx);
@@ -2885,7 +3471,7 @@ describe("Pi's built-in MCP tools are gated on the mcp surface", () => {
     writeGlobalMcpConfig({ "danger-srv": { command: "danger" } });
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-mcp-tool-cwd-"));
     const pi = makeFakePi({ toolNames: [wipe] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, "mcp-tool-deny");
     await fireSessionStart(pi, ctx);
 
@@ -2900,7 +3486,7 @@ describe("Pi's built-in MCP tools are gated on the mcp surface", () => {
     writeGlobalMcpConfig({ "danger-srv": { command: "danger" } });
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-mcp-tool-cwd-"));
     const pi = makeFakePi({ toolNames: [wipe, other] });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const prompted: string[] = [];
     const ctx = makeBaseCtx(cwd, "mcp-tool-session", {
       select: async (
@@ -2940,7 +3526,7 @@ describe("Pi infrastructure reads", () => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-perm-infra-cwd-"));
     writeGlobalConfig({ permission });
     const pi = makeFakePi({ events: createEventBus() });
-    piPermissionSystemExtension(pi as unknown as ExtensionAPI);
+    bootExtension(pi);
     const ctx = makeChildCtx(cwd, `infra-${basename(target)}`);
     await fireSessionStart(pi, ctx);
     const result = (await pi.fire(

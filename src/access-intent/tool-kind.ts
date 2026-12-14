@@ -1,4 +1,5 @@
 import type { ShellToolsConfig } from "#src/config/config-schema";
+import type { DeepReadonly } from "#src/types";
 import { getNonEmptyString, toRecord } from "#src/value-guards";
 import { PATH_BEARING_TOOLS } from "./path-surfaces";
 
@@ -111,7 +112,7 @@ export interface ShellInvocation {
 export function resolveShellInvocation(
   toolName: string,
   input: unknown,
-  aliases: ShellToolsConfig | undefined,
+  aliases: DeepReadonly<ShellToolsConfig> | undefined,
 ): ShellInvocation | null {
   const name = toolName.trim();
   const record = toRecord(input);
@@ -140,7 +141,7 @@ export function resolveShellInvocation(
 }
 
 /** One configured shell-tool alias. */
-type ShellToolAlias = ShellToolsConfig[string];
+type ShellToolAlias = DeepReadonly<ShellToolsConfig[string]>;
 
 /**
  * Evaluate a shell alias's optional `whenArgument`/`whenEquals` predicate.

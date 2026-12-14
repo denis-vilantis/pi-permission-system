@@ -1,21 +1,28 @@
+import type { DeepReadonly } from "#src/types";
 import type {
   CommandEffectsConfig,
   CommandEffectsEntry,
 } from "./config-schema";
 
 /**
- * Which user config scope a `commandEffects` declaration came from.
+ * Which user config file a `commandEffects` declaration came from: a scope's
+ * `config.json`, or the machine-local `config.local.json` beside it.
  *
- * Agent frontmatter is not a channel (ADR 0013 §7, §9), so there is no third
- * value: a subagent declaring its own tools read-only would be self-granted
- * relief.
+ * Agent frontmatter is not a `commandEffects` channel (ADR 0013 §7, §9), so
+ * there is no agent value: a subagent declaring its own tools read-only would
+ * be self-granted relief.
  */
-export type DeclarationScope = "global" | "project";
+export type DeclarationScope =
+  | "global"
+  | "global-local"
+  | "project"
+  | "project-local";
 
 /** One declared command, stamped with the scope that declared it. */
 export interface DeclaredCommandEffect {
   readonly scope: DeclarationScope;
-  readonly entry: CommandEffectsEntry;
+  /** The config file's entry, shared by reference with the cached parse. */
+  readonly entry: DeepReadonly<CommandEffectsEntry>;
 }
 
 /**
@@ -44,7 +51,7 @@ export const NO_DECLARED_COMMAND_EFFECTS: DeclaredCommandEffects = {};
  */
 export function foldDeclaredCommandEffects(
   base: DeclaredCommandEffects,
-  layer: CommandEffectsConfig | undefined,
+  layer: DeepReadonly<CommandEffectsConfig> | undefined,
   scope: DeclarationScope,
 ): DeclaredCommandEffects {
   if (layer === undefined) return base;

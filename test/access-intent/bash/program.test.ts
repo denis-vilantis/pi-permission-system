@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Default is identity so all existing lexical tests are unaffected.
 // Every other fs binding passes through to the real module, so filesystem-
 // backed helpers (lstatSync, mkdtempSync, symlinkSync, …) stay usable here.
-const realpathSync = vi.hoisted(() =>
-  vi.fn<(path: string) => string>((p) => p),
-);
+const realpathSync = vi.hoisted(() => {
+  const fn = vi.fn<(path: string) => string>((p) => p);
+  // `native` is the same spy, so the POSIX canonicalizer is controlled too.
+  return Object.assign(fn, { native: fn });
+});
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return {
@@ -628,6 +630,7 @@ describe("BashProgram", () => {
             text: "bash -c 'rm -rf /tmp/x'",
             wrapperKind: "opaque-payload",
             executedUnit: "rm -rf /tmp/x",
+            executedCommandUnits: [{ text: "rm -rf /tmp/x" }],
             // The path projection reads the payload as a relative path.
             spellings: ["bash -c /projects/my-app/rm -rf /tmp/x"],
           },
@@ -644,6 +647,7 @@ describe("BashProgram", () => {
             text: "sudo rm -rf /",
             wrapperKind: "indirection",
             executedUnit: "rm -rf /",
+            executedCommandUnits: [{ text: "rm -rf /" }],
           },
         ]);
       });
@@ -658,6 +662,18 @@ describe("BashProgram", () => {
       ])("keeps the words of %s in its unit", async (command, text) => {
         const program = await BashProgram.parse(command, normalizer);
         expect(program.commands()).toEqual([{ text }]);
+      });
+
+      it("spells an argument after the redirect at its place in the unit", async () => {
+        // One space joins the words where the redirect sat, so the argument's
+        // place in the unit is not its place in the source.
+        const program = await BashProgram.parse(
+          "rm  2>/dev/null   builds/x",
+          normalizer,
+        );
+        expect(program.commands()).toEqual([
+          { text: "rm builds/x", spellings: ["rm /projects/my-app/builds/x"] },
+        ]);
       });
 
       it("gives the words to the last command of a list", async () => {
@@ -681,6 +697,7 @@ describe("BashProgram", () => {
             text: "sudo rm -rf /",
             wrapperKind: "indirection",
             executedUnit: "rm -rf /",
+            executedCommandUnits: [{ text: "rm -rf /" }],
           },
         ]);
       });
@@ -705,6 +722,7 @@ describe("BashProgram", () => {
             text: "sudo rm -rf /",
             wrapperKind: "indirection",
             executedUnit: "rm -rf /",
+            executedCommandUnits: [{ text: "rm -rf /" }],
           },
         ]);
       });
@@ -757,6 +775,7 @@ describe("BashProgram", () => {
             text: "xargs grep foo",
             wrapperKind: "indirection",
             executedUnit: "grep foo",
+            executedCommandUnits: [{ text: "grep foo" }],
           },
         ]);
       });
@@ -774,6 +793,7 @@ describe("BashProgram", () => {
             text: "xargs grep foo",
             wrapperKind: "indirection",
             executedUnit: "grep foo",
+            executedCommandUnits: [{ text: "grep foo" }],
           },
           { text: "a" },
           { text: "b" },
@@ -793,6 +813,7 @@ describe("BashProgram", () => {
             text: "xargs grep foo",
             wrapperKind: "indirection",
             executedUnit: "grep foo",
+            executedCommandUnits: [{ text: "grep foo" }],
           },
           { text: "a" },
           { text: "b" },
@@ -811,6 +832,7 @@ describe("BashProgram", () => {
             text: 'xargs find "$HOME"',
             wrapperKind: "indirection",
             executedUnit: 'find "$HOME"',
+            executedCommandUnits: [{ text: 'find "$HOME"' }],
           },
         ]);
       });
@@ -825,6 +847,7 @@ describe("BashProgram", () => {
             text: "xargs grep foo",
             wrapperKind: "indirection",
             executedUnit: "grep foo",
+            executedCommandUnits: [{ text: "grep foo" }],
             floorExemption: "core-reader",
           },
         ]);
@@ -1333,6 +1356,10 @@ describe("BashProgram", () => {
               text: command,
               wrapperKind: "indirection",
               executedUnit: "(rm x)",
+              executedCommandUnits: [
+                { text: "(rm x)" },
+                { text: "rm x", context: "subshell" },
+              ],
             },
           ]);
         },
@@ -1354,6 +1381,10 @@ describe("BashProgram", () => {
             text: "time -p (rm x)",
             wrapperKind: "indirection",
             executedUnit: "(rm x)",
+            executedCommandUnits: [
+              { text: "(rm x)" },
+              { text: "rm x", context: "subshell" },
+            ],
             parseUnresolved: true,
           },
         ]);
@@ -1446,6 +1477,7 @@ describe("BashProgram", () => {
             text,
             wrapperKind: "opaque-payload",
             executedUnit: "rm -rf /",
+            executedCommandUnits: [{ text: "rm -rf /" }],
             // The path projection reads the payload as a relative path, so
             // the unit carries its absolute spelling; the floor holds anyway.
             spellings: [text.replace('"rm -rf /"', "/projects/my-app/rm -rf ")],
@@ -1463,6 +1495,7 @@ describe("BashProgram", () => {
             text: 'bash -c "rm -rf /"',
             wrapperKind: "opaque-payload",
             executedUnit: "rm -rf /",
+            executedCommandUnits: [{ text: "rm -rf /" }],
             spellings: ["bash -c /projects/my-app/rm -rf "],
           },
         ]);
@@ -1497,8 +1530,14 @@ describe("BashProgram", () => {
         "flags %s as an indirection wrapper",
         async (command, text, executedUnit) => {
           const program = await BashProgram.parse(command, normalizer);
+          // Every row's executed command is one simple command.
           expect(program.commands()).toEqual([
-            { text, wrapperKind: "indirection", executedUnit },
+            {
+              text,
+              wrapperKind: "indirection",
+              executedUnit,
+              executedCommandUnits: [{ text: executedUnit }],
+            },
           ]);
         },
       );
@@ -1520,6 +1559,7 @@ describe("BashProgram", () => {
               text: command,
               wrapperKind: "indirection",
               executedUnit,
+              executedCommandUnits: [{ text: executedUnit }],
               floorExemption: "execution-modifier",
             },
           ]);
@@ -1536,6 +1576,7 @@ describe("BashProgram", () => {
             text: "sudo aws s3 ls",
             wrapperKind: "indirection",
             executedUnit: "aws s3 ls",
+            executedCommandUnits: [{ text: "aws s3 ls" }],
           },
         ]);
       });
@@ -1572,6 +1613,7 @@ describe("BashProgram", () => {
               text: command,
               wrapperKind: "indirection",
               executedUnit,
+              executedCommandUnits: [{ text: executedUnit }],
               ...spellings,
             },
           ]);
@@ -1618,6 +1660,165 @@ describe("BashProgram", () => {
           { text: "xargs", wrapperKind: "indirection" },
         ]);
       });
+    });
+
+    describe("a wrapper unit's executed command units", () => {
+      /** The executed command units of the command's first unit. */
+      async function executedUnitsOf(command: string) {
+        const program = await BashProgram.parse(command, normalizer);
+        return program.commands()[0].executedCommandUnits;
+      }
+
+      it.each([
+        ["sudo rm x", "rm x"],
+        ["xargs rm", "rm"],
+        ["find . -exec rm {} \\;", "rm {}"],
+        ["time rm x", "rm x"],
+        ["bash -c 'rm x'", "rm x"],
+        ['eval "rm x"', "rm x"],
+      ])("enumerates what %s runs as %s", async (command, unit) => {
+        expect(await executedUnitsOf(command)).toEqual([{ text: unit }]);
+      });
+
+      it("enumerates every command of an inline shell's program", async () => {
+        expect(await executedUnitsOf("bash -c 'cd /tmp && rm x'")).toEqual([
+          { text: "cd /tmp" },
+          { text: "rm x" },
+        ]);
+      });
+
+      it("enumerates a wrapper inside an inline shell with its own units", async () => {
+        expect(await executedUnitsOf("bash -c 'sudo rm x'")).toEqual([
+          {
+            text: "sudo rm x",
+            wrapperKind: "indirection",
+            executedUnit: "rm x",
+            executedCommandUnits: [{ text: "rm x" }],
+          },
+        ]);
+      });
+
+      it("leaves them to the subshell a time ( … ) unit descends", async () => {
+        const program = await BashProgram.parse("time (rm x)", normalizer);
+        const [timed] = program.commands();
+        expect(timed.text).toBe("time (rm x)");
+        expect(timed.executedCommandUnits).toBeUndefined();
+      });
+
+      it.each(["grep foo", "env"])("is absent for %s", async (command) => {
+        expect(await executedUnitsOf(command)).toBeUndefined();
+      });
+
+      it("spells each argument of the command it runs as the command's own word", async () => {
+        const program = await BashProgram.parse("sudo rm builds/x", normalizer);
+        expect(program.commands()).toEqual([
+          {
+            text: "sudo rm builds/x",
+            wrapperKind: "indirection",
+            executedUnit: "rm builds/x",
+            executedUnitSpellings: ["rm /projects/my-app/builds/x"],
+            executedCommandUnits: [
+              {
+                text: "rm builds/x",
+                spellings: ["rm /projects/my-app/builds/x"],
+              },
+            ],
+            spellings: ["sudo rm /projects/my-app/builds/x"],
+          },
+        ]);
+      });
+
+      it("borrows no spelling from a primary word at the same offsets", async () => {
+        // The primary tree's speller answers by source span, and `c/d` in the
+        // re-parsed `rm c/d` sits at the span `a/b` holds in the command, so
+        // the re-parse is spelled from the peeled words alone.
+        const program = await BashProgram.parse(
+          "ls a/b; sudo rm c/d",
+          normalizer,
+        );
+        expect(program.commands()[1].executedCommandUnits).toEqual([
+          { text: "rm c/d", spellings: ["rm /projects/my-app/c/d"] },
+        ]);
+      });
+
+      it("spells a word after a non-ASCII one at its own span", async () => {
+        // Tree-sitter's indices count UTF-16 code units, as the words' offsets
+        // do; a byte count would put `b/x` one place to the right.
+        expect(await executedUnitsOf("sudo rm café b/x")).toEqual([
+          { text: "rm café b/x", spellings: ["rm café /projects/my-app/b/x"] },
+        ]);
+      });
+
+      it("spells the command behind nested wrappers", async () => {
+        expect(await executedUnitsOf("sudo timeout 5 rm builds/x")).toEqual([
+          { text: "rm builds/x", spellings: ["rm /projects/my-app/builds/x"] },
+        ]);
+      });
+
+      it("spells no argument of a command find runs in each match's directory", async () => {
+        expect(await executedUnitsOf("find . -execdir rm sub/a \\;")).toEqual([
+          { text: "rm sub/a" },
+        ]);
+        expect(await executedUnitsOf("find . -exec rm sub/a \\;")).toEqual([
+          { text: "rm sub/a", spellings: ["rm /projects/my-app/sub/a"] },
+        ]);
+      });
+
+      it.each([
+        ["fd -C sub -x rm sub/a", "rm sub/a"],
+        ["parallel rm sub/a ::: x", "rm sub/a ::: x"],
+      ])(
+        "spells no argument of what %s runs, which may run elsewhere",
+        async (command, text) => {
+          expect(await executedUnitsOf(command)).toEqual([{ text }]);
+        },
+      );
+
+      it("spells no argument of an inline shell's payload", async () => {
+        expect(await executedUnitsOf("bash -c 'rm builds/x'")).toEqual([
+          { text: "rm builds/x" },
+        ]);
+      });
+
+      it("spells no argument of a salvaged wrapper's command", async () => {
+        const program = await BashProgram.parse(
+          "cat <<'MSG' 2>&1 | sudo rm builds/x\nmsg\nMSG",
+          normalizer,
+        );
+        const salvaged = program
+          .commands()
+          .filter((unit) => unit.salvaged === true && unit.wrapperKind);
+        // The salvage reads the region twice, so the wrapper is listed twice.
+        expect(salvaged.map((unit) => unit.executedCommandUnits)).toEqual([
+          [{ text: "rm builds/x" }],
+          [{ text: "rm builds/x" }],
+        ]);
+      });
+    });
+
+    describe("a wrapper unit's executed unit spellings", () => {
+      /** The other spellings of the command's first unit's executed unit. */
+      async function executedUnitSpellingsOf(command: string) {
+        const program = await BashProgram.parse(command, normalizer);
+        return program.commands()[0].executedUnitSpellings;
+      }
+
+      it.each([
+        ["time rm builds/x", ["rm /projects/my-app/builds/x"]],
+        ["time rm 'a b/c'", ["rm /projects/my-app/a b/c"]],
+        ["sudo timeout 5 rm builds/x", ["rm /projects/my-app/builds/x"]],
+        ["sudo ~/bin/x", [join(homedir(), "bin/x")]],
+      ])("spells what %s runs as %j", async (command, spellings) => {
+        expect(await executedUnitSpellingsOf(command)).toEqual(spellings);
+      });
+
+      it.each(["time rm x", "time ./deploy.sh prod", "bash -c 'rm builds/x'"])(
+        "is absent when nothing in what %s runs is spelled",
+        async (command) => {
+          const program = await BashProgram.parse(command, normalizer);
+          expect("executedUnitSpellings" in program.commands()[0]).toBe(false);
+        },
+      );
     });
 
     describe("floor exemption", () => {
@@ -2032,6 +2233,7 @@ describe("BashProgram", () => {
           text: "sudo rm -rf /",
           wrapperKind: "indirection",
           executedUnit: "rm -rf /",
+          executedCommandUnits: [{ text: "rm -rf /" }],
           parseUnresolved: true,
           salvaged: true,
         };
@@ -2577,59 +2779,23 @@ describe("BashProgram", () => {
   });
 });
 
-describe("BashProgram: a config-declared wrapper vocabulary", () => {
+describe("BashProgram: arithmetic host marks", () => {
   const normalizer = new PathNormalizer(
     pathFlavorForPlatform(process.platform),
     process.cwd(),
   );
 
-  it("classifies a declared prefix wrapper and peels its subcommand", async () => {
-    const program = await BashProgram.parse("rtk git push", normalizer, {
-      wrappers: { rtk: { floor: "inherit" } },
-    });
-    expect(program.commands()).toEqual([
-      {
-        text: "rtk git push",
-        wrapperKind: "indirection",
-        executedUnit: "git push",
-        floorExemption: "declared",
-        wrapperFloor: "inherit",
-      },
-    ]);
-  });
-
-  it("leaves an undeclared wrapper ordinary", async () => {
-    const program = await BashProgram.parse("rtk git push", normalizer);
-    expect(program.commands()).toEqual([{ text: "rtk git push" }]);
-  });
-
-  it("floors a declared wrapper that does not inherit", async () => {
-    const program = await BashProgram.parse("rtk git push", normalizer, {
-      wrappers: { rtk: {} },
-    });
-    expect(program.commands()).toEqual([
-      {
-        text: "rtk git push",
-        wrapperKind: "indirection",
-        executedUnit: "git push",
-      },
-    ]);
-  });
-
-  it("applies a built-in floor declaration without changing its arity", async () => {
-    const program = await BashProgram.parse(
-      "xargs -I{} rm {}",
-      normalizer,
-      { wrappers: { xargs: { floor: "inherit" } } },
-    );
-    expect(program.commands()).toEqual([
-      {
-        text: "xargs -I{} rm {}",
-        wrapperKind: "indirection",
-        executedUnit: "rm {}",
-        floorExemption: "declared",
-        wrapperFloor: "inherit",
-      },
-    ]);
+  it.each([
+    ["echo $((x))", ["echo $((x))"]],
+    ["echo hi > $((x))", ["echo hi"]],
+    ["(echo $((x)))", ["(echo $((x)))", "echo $((x))"]],
+    ["{ echo $((x)); }", ["{ echo $((x)); }", "echo $((x))"]],
+  ])("marks every unit of %s as an arithmetic host", async (command, texts) => {
+    const program = await BashProgram.parse(command, normalizer);
+    const units = program.commands();
+    expect(units.map((unit) => unit.text)).toEqual(texts);
+    for (const unit of units) {
+      expect(unit.arithmeticHost).toBe(true);
+    }
   });
 });

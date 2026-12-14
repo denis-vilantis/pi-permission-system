@@ -15,7 +15,6 @@ import { parseUnresolvedWithin } from "./parse-health";
 import { type BashReparser, getParser, getWarmBashParser } from "./parser";
 import { ShellVariables } from "./shell-variable-expansion";
 import { withSalvagedRoots } from "./unresolved-salvage";
-import type { WrapperVocabulary } from "./wrapper-analysis";
 
 export type { BashCommand, BashExternalPath, BashPathRuleCandidate };
 
@@ -31,8 +30,6 @@ export interface BashParseOptions {
    * pure-reader core proves nothing about. Absent means none.
    */
   readonly commandEffects?: DeclaredCommandEffects;
-  /** The config-declared wrapper vocabulary (`bashWrappers`). */
-  readonly wrappers?: WrapperVocabulary;
 }
 
 /**
@@ -123,14 +120,9 @@ export class BashProgram {
         return new BashProgram(
           command,
           [
-            ...collectCommands(
-              tree.rootNode,
-              words,
-              argumentSpellings,
-              options?.wrappers,
-            ),
+            ...collectCommands(tree.rootNode, words, parser, argumentSpellings),
             ...salvaged.flatMap((root) =>
-              collectSalvagedCommands(root, words, options?.wrappers),
+              collectSalvagedCommands(root, words, parser),
             ),
           ],
           externalAccesses,

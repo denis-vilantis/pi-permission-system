@@ -1,7 +1,4 @@
-import {
-  type DecisionSource,
-  effectiveDecider,
-} from "#src/authority/decision-source";
+import { type Decider, effectiveDecider } from "#src/authority/decider";
 import { EXTENSION_ID } from "#src/config/extension-config";
 import type { BashCommandContext } from "#src/types";
 import { DEFAULT_RENDER_BUDGET } from "./dialog-renderer";
@@ -59,12 +56,12 @@ export interface AgentRenderBudget {
  * A `forwarded` decision is dispatched on the decider inside the responding
  * session: the hop says *where*, and the agent is told *what*.
  *
- * Exhaustive with no `default`, so a new {@link DecisionSource} variant is a
+ * Exhaustive with no `default`, so a new {@link Decider} variant is a
  * compile error here rather than a silent user attribution.
  */
 export function renderRefusal(
   payload: PromptPayload,
-  decidedBy: DecisionSource,
+  decidedBy: Decider,
   denialReason: string | null,
   budget: AgentRenderBudget = DEFAULT_RENDER_BUDGET,
 ): string {
@@ -102,16 +99,16 @@ export function renderRefusal(
         decidedElsewhere,
       });
     // Three different reasons share this arm. `user` is the render's true
-    // subject: a human refused, and the sentence says so. The three below it
-    // never refuse at all — a session grant, an infrastructure read, and yolo
-    // only ever allow — so they are unreachable here and listed only to keep
-    // the switch exhaustive. A `forwarded` reaching this far named no inner
-    // decider (an older responder), so the hop is all that is known, and the
-    // user render is the fail-soft answer rather than the accurate one.
+    // subject: a human refused, and the sentence says so. The ones below it
+    // never refuse at all — a session grant, an infrastructure read, and
+    // auto-approve only ever allow — so they are unreachable here and listed
+    // only to keep the switch exhaustive. A `forwarded` reaching this far named
+    // no inner decider (an older responder), so the hop is all that is known,
+    // and the user render is the fail-soft answer rather than the accurate one.
     case "user":
     case "session_approval":
     case "infrastructure_read":
-    case "yolo":
+    case "auto_approve":
     case "forwarded":
       return renderUserDenial(payload, denialReason, budget);
   }

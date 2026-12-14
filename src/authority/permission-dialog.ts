@@ -1,5 +1,8 @@
-import type { SessionGrantWidth } from "#src/session/approval-grant";
-import type { DecisionSource } from "./decision-source";
+import type {
+  ApprovalGrant,
+  SessionGrantWidth,
+} from "#src/session/approval-grant";
+import type { Decider } from "./decider";
 
 export type PermissionDecisionState =
   | "approved"
@@ -36,13 +39,22 @@ export type PermissionPromptDecision = {
    */
   sessionGrantWidth?: SessionGrantWidth;
   /**
+   * The grants a session-scoped answer covers when an authorizer link narrowed
+   * the ask before it was answered, so the recorder grants what the human was
+   * shown rather than the gate's suggestion for the whole ask.
+   *
+   * Absent means the gate's own suggestion; empty means nothing. The two must
+   * never be conflated: absence falls back to the wider grant.
+   */
+  narrowedGrants?: readonly ApprovalGrant[];
+  /**
    * What decided this request, stamped by the site that decided it.
    *
    * Required: every decision names its decider, and the type is what
    * guarantees it rather than a convention each producer has to remember — the
    * same discipline `PromptPermissionDetails.payload` carries (#726).
    */
-  decidedBy: DecisionSource;
+  decidedBy: Decider;
 };
 
 /**

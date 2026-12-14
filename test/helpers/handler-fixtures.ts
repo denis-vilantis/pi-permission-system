@@ -85,6 +85,7 @@ export function makePromptOptions(
   return {
     cwd: "/test/project",
     selectedTools: [],
+    hiddenTools: [],
     toolSnippets: {},
     toolGuidelines: {},
     promptGuidelines: [],
@@ -166,7 +167,7 @@ export function makeCheckResult(
     state: "allow",
     toolName: "read",
     source: "tool",
-    origin: "builtin",
+    origin: { layer: "default" },
     ...overrides,
   };
 }
@@ -259,7 +260,7 @@ export function makeSurfaceCheck(
       return {
         toolName: surface,
         source: "tool",
-        origin: "builtin",
+        origin: { layer: "default" },
         ...base,
       };
     });
@@ -333,8 +334,6 @@ export function makeHandler(overrides?: {
   tools?: string[];
   /** Inject `shellTools` aliases into the session config (#574). */
   shellTools?: ShellToolsConfig;
-  /** Standing yolo setting for the runner's residual-ask grant (#712). */
-  yolo?: boolean;
 }) {
   const configStore =
     overrides?.shellTools !== undefined
@@ -428,13 +427,7 @@ export function makeHandler(overrides?: {
       decidedBy: DECIDED_BY_HUMAN,
     }),
   };
-  const runner = new GateRunner(
-    resolver,
-    recorder,
-    prompter,
-    reporter,
-    () => overrides?.yolo ?? false,
-  );
+  const runner = new GateRunner(resolver, recorder, prompter, reporter);
   const handler = new PermissionGateHandler(
     session,
     toolRegistry,

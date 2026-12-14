@@ -20,9 +20,11 @@ import type { PermissionCheckResult, PermissionState } from "#src/types";
 import { makeCheckResult } from "#test/helpers/handler-fixtures";
 
 // Mock node:fs so realpathSync (the canonical alias) is controllable.
-const realpathSync = vi.hoisted(() =>
-  vi.fn<(path: string) => string>((p) => p),
-);
+const realpathSync = vi.hoisted(() => {
+  const fn = vi.fn<(path: string) => string>((p) => p);
+  // `native` is the same spy, so the POSIX canonicalizer is controlled too.
+  return Object.assign(fn, { native: fn });
+});
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return {
@@ -40,8 +42,6 @@ const resolveBashAdvisoryCheck = vi.hoisted(() =>
       command: string,
       agentName: string | undefined,
       resolver: unknown,
-      normalizer: unknown,
-      wrappers: unknown,
     ) => PermissionCheckResult
   >(),
 );
@@ -105,14 +105,10 @@ function makeService(overrides?: {
   accessExtractorRegistry?: ToolAccessExtractorRegistrar &
     ToolAccessExtractorLookup;
   authorizerRegistry?: AuthorizerRegistrar;
-  bashWrappers?: { rtk: { floor: "inherit" } };
 }) {
   const resolver = overrides?.resolver ?? makeResolver();
   // The published service always answers against the parent session's cwd.
-  const session = {
-    getPathNormalizer: () => normalizer,
-    getBashWrappers: () => overrides?.bashWrappers,
-  };
+  const session = { getPathNormalizer: () => normalizer };
   const formatterRegistry =
     overrides?.formatterRegistry ?? makeFormatterRegistry();
   const accessExtractorRegistry =
@@ -174,7 +170,6 @@ describe("checkPermission", () => {
       "my-agent",
       resolver,
       normalizer,
-      undefined,
     );
     expect(result).toBe(expected);
   });
@@ -187,20 +182,6 @@ describe("checkPermission", () => {
       undefined,
       resolver,
       normalizer,
-      undefined,
-    );
-  });
-
-  it("relays the session's declared wrapper vocabulary to the advisory resolver", () => {
-    const bashWrappers = { rtk: { floor: "inherit" } } as const;
-    const { service, resolver } = makeService({ bashWrappers });
-    service.checkPermission("bash", "rtk git push");
-    expect(resolveBashAdvisoryCheck).toHaveBeenCalledWith(
-      "rtk git push",
-      undefined,
-      resolver,
-      normalizer,
-      bashWrappers,
     );
   });
 

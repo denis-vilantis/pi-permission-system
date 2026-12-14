@@ -1,27 +1,17 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ScopeName } from "#src/policy/rule";
 import type { ScopeConfig } from "#src/types";
 import { toRecord } from "#src/value-guards";
+import { ConfigFileReader, fileStamp } from "./config-file-reader";
 import {
-  loadUnifiedConfig,
+  type ConfigFileSource,
   normalizeFlatPermissionValue,
   stripJsonComments,
 } from "./config-loader";
-import { getGlobalConfigPath } from "./config-paths";
+import { getGlobalConfigPath, getLocalConfigPathBeside } from "./config-paths";
 import { extractFrontmatter, parseSimpleYamlMap } from "./yaml-frontmatter";
-
-// ---------------------------------------------------------------------------
-// File-stamp helper
-// ---------------------------------------------------------------------------
-
-function getFileStamp(path: string): string {
-  try {
-    return String(statSync(path).mtimeMs);
-  } catch {
-    return "missing";
-  }
-}
 
 // ---------------------------------------------------------------------------
 // MCP server-name reading helpers
@@ -64,20 +54,50 @@ function getConfiguredMcpServerNamesFromPaths(
 // Resolved policy paths
 // ---------------------------------------------------------------------------
 
-export interface ResolvedPolicyPaths {
-  globalConfigPath: string;
-  globalConfigExists: boolean;
-  projectConfigPath: string | null;
-  projectConfigExists: boolean;
-  agentsDir: string;
-  agentsDirExists: boolean;
-  projectAgentsDir: string | null;
-  projectAgentsDirExists: boolean;
+/**
+ * Where one config scope is read from, and whether that place exists. An
+ * agent scope names its directory: which agent's file loads is decided per
+ * check, not here.
+ */
+export interface ResolvedScopePath {
+  readonly name: ScopeName;
+  /** `null` when the scope has no location (no project is configured). */
+  readonly path: string | null;
+  readonly exists: boolean;
 }
+
+/** Every config scope's location, lowest precedence first. */
+export type ResolvedPolicyPaths = readonly ResolvedScopePath[];
 
 // ---------------------------------------------------------------------------
 // PolicyLoader interface
 // ---------------------------------------------------------------------------
+
+/**
+ * One config scope's contribution to an agent's policy.
+ *
+ * `file` is the policy file the scope is read from, present or not. A scope
+ * with no location (no project is configured, no agent is running) has no
+ * file and, by construction, holds nothing, so a scope holding rules always
+ * names the file they came from.
+ */
+export type PolicyScope = {
+  readonly name: ScopeName;
+  /**
+   * Whether an invalid file at this scope floors the composed policy
+   * `allow`→`ask` (#646). False for a scope nothing is inherited beneath.
+   */
+  readonly floorsWhenInvalid: boolean;
+} & (
+  | { readonly file: string; readonly config: ScopeConfig }
+  | { readonly file: null; readonly config: EmptyScopeConfig }
+);
+
+/** The config of a scope with no location: no rules, never invalid. */
+interface EmptyScopeConfig {
+  readonly permission?: undefined;
+  readonly invalid?: undefined;
+}
 
 /**
  * Abstraction over file I/O for loading permission policy from disk.
@@ -86,14 +106,12 @@ export interface ResolvedPolicyPaths {
  * merge + evaluation logic can be tested with an in-memory stub.
  */
 export interface PolicyLoader {
-  loadGlobalConfig(): ScopeConfig;
-  loadProjectConfig(): ScopeConfig;
-  loadAgentConfig(agentName?: string): ScopeConfig;
-  loadProjectAgentConfig(agentName?: string): ScopeConfig;
+  /** The config scopes for `agentName`, lowest precedence first. */
+  loadScopes(agentName?: string): readonly PolicyScope[];
   getConfiguredMcpServerNames(): readonly string[];
   /** Combined mtime stamp for cache invalidation. */
   getCacheStamp(agentName?: string): string;
-  /** Resolved paths for the /permission-system show command. */
+  /** Where each scope is read from, for the `config.resolved` log entry. */
   getResolvedPolicyPaths(): ResolvedPolicyPaths;
 }
 
@@ -121,8 +139,7 @@ type FileCacheEntry<TValue> = {
 };
 
 // ---------------------------------------------------------------------------
-// Options shared between FilePolicyLoader and the backward-compat
-// PermissionManager constructor.
+// FilePolicyLoader options
 // ---------------------------------------------------------------------------
 
 export interface PolicyLoaderOptions {
@@ -138,6 +155,11 @@ export interface PolicyLoaderOptions {
    */
   projectMcpConfigPath?: string;
   mcpServerNames?: readonly string[];
+  /**
+   * Where the config files are parsed. Production shares one reader with
+   * `ConfigStore`, so both views of a file derive from one parse.
+   */
+  configFiles?: ConfigFileSource;
 }
 
 // ---------------------------------------------------------------------------
@@ -149,34 +171,49 @@ export interface PolicyLoaderOptions {
  * mtime-based caching.
  */
 export class FilePolicyLoader implements PolicyLoader {
-  private readonly globalConfigPath: string;
-  private readonly agentsDir: string;
-  private readonly projectGlobalConfigPath: string | null;
-  private readonly projectAgentsDir: string | null;
+  /** Every scope source, lowest precedence first. */
+  private readonly scopeSources: readonly ScopeSource[];
   private readonly globalMcpConfigPath: string;
   private readonly projectMcpConfigPath: string | null;
   private readonly configuredMcpServerNamesOverride: readonly string[] | null;
 
-  private globalConfigCache: FileCacheEntry<ScopeConfig> | null = null;
-  private projectGlobalConfigCache: FileCacheEntry<ScopeConfig> | null = null;
-  private readonly agentConfigCache = new Map<
-    string,
-    FileCacheEntry<ScopeConfig>
-  >();
-  private readonly projectAgentConfigCache = new Map<
-    string,
-    FileCacheEntry<ScopeConfig>
-  >();
   private configuredMcpServerNamesCache: FileCacheEntry<
     readonly string[]
   > | null = null;
 
   constructor(options: PolicyLoaderOptions = {}) {
-    this.globalConfigPath =
-      options.globalConfigPath ?? defaultGlobalConfigPath();
-    this.agentsDir = options.agentsDir ?? defaultAgentsDir();
-    this.projectGlobalConfigPath = options.projectGlobalConfigPath ?? null;
-    this.projectAgentsDir = options.projectAgentsDir ?? null;
+    const configFiles = options.configFiles ?? new ConfigFileReader();
+    const globalPath = options.globalConfigPath ?? defaultGlobalConfigPath();
+    const projectPath = options.projectGlobalConfigPath ?? null;
+    // Global is the lowest precedence, so nothing more permissive is
+    // inherited beneath it: an invalid global file does not floor. Each
+    // machine-local file sits beside its scope's `config.json`, read after it.
+    this.scopeSources = [
+      new ConfigFileScopeSource("global", globalPath, false, configFiles),
+      new ConfigFileScopeSource(
+        "global-local",
+        getLocalConfigPathBeside(globalPath),
+        true,
+        configFiles,
+      ),
+      new ConfigFileScopeSource("project", projectPath, true, configFiles),
+      new ConfigFileScopeSource(
+        "project-local",
+        projectPath === null ? null : getLocalConfigPathBeside(projectPath),
+        true,
+        configFiles,
+      ),
+      new AgentFileScopeSource(
+        "agent",
+        options.agentsDir ?? defaultAgentsDir(),
+        true,
+      ),
+      new AgentFileScopeSource(
+        "project-agent",
+        options.projectAgentsDir ?? null,
+        true,
+      ),
+    ];
     this.globalMcpConfigPath =
       options.globalMcpConfigPath ?? defaultGlobalMcpConfigPath();
     this.projectMcpConfigPath = options.projectMcpConfigPath ?? null;
@@ -191,63 +228,157 @@ export class FilePolicyLoader implements PolicyLoader {
       : null;
   }
 
-  // ── Scope loaders ────────────────────────────────────────────────────
-  //
-  // A config file's schema errors are not kept here: `ConfigStore` loads the
-  // same files through the same `loadUnifiedConfig` and reports them, so this
-  // loader reads them only to decide whether a scope fails closed (#953).
+  // ── Scopes ───────────────────────────────────────────────────────────
 
-  loadGlobalConfig(): ScopeConfig {
-    const stamp = getFileStamp(this.globalConfigPath);
-    if (this.globalConfigCache?.stamp === stamp) {
-      return this.globalConfigCache.value;
+  loadScopes(agentName?: string): readonly PolicyScope[] {
+    return this.scopeSources.map((source) => source.scope(agentName));
+  }
+
+  // ── MCP server names ─────────────────────────────────────────────────
+
+  getConfiguredMcpServerNames(): readonly string[] {
+    if (this.configuredMcpServerNamesOverride) {
+      return this.configuredMcpServerNamesOverride;
     }
 
-    const { config } = loadUnifiedConfig(this.globalConfigPath);
+    const paths = this.projectMcpConfigPath
+      ? [this.globalMcpConfigPath, this.projectMcpConfigPath]
+      : [this.globalMcpConfigPath];
+    const stamp = paths.map((path) => `${path}:${fileStamp(path)}`).join("|");
+    if (this.configuredMcpServerNamesCache?.stamp === stamp) {
+      return this.configuredMcpServerNamesCache.value;
+    }
 
-    const value: ScopeConfig = {
-      permission: config.permission,
-    };
-
-    this.globalConfigCache = { stamp, value };
+    const value = getConfiguredMcpServerNamesFromPaths(paths);
+    this.configuredMcpServerNamesCache = { stamp, value };
     return value;
   }
 
-  loadProjectConfig(): ScopeConfig {
-    if (!this.projectGlobalConfigPath) {
-      return {};
+  // ── Cache stamp ───────────────────────────────────────────────────────
+
+  getCacheStamp(agentName?: string): string {
+    return this.scopeSources.map((source) => source.stamp(agentName)).join("|");
+  }
+
+  // ── Resolved paths ────────────────────────────────────────────────────
+
+  getResolvedPolicyPaths(): ResolvedPolicyPaths {
+    return this.scopeSources.map((source) => source.resolvedPath());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scope sources
+// ---------------------------------------------------------------------------
+
+/** One config scope's file, read with mtime caching. */
+interface ScopeSource {
+  scope(agentName?: string): PolicyScope;
+  /** The file's mtime stamp, for the loader's combined cache stamp. */
+  stamp(agentName?: string): string;
+  resolvedPath(): ResolvedScopePath;
+}
+
+/**
+ * A scope held in one config file (a `config.json`, or the machine-local
+ * `config.local.json` beside it), validated strictly. A file that is present
+ * but rejected (parse error or schema rejection) marks the scope `invalid`; an
+ * absent file, or no path at all, is a plain empty scope.
+ *
+ * The file is read through the reader `ConfigStore` shares, so the policy and
+ * the extension settings derive from one parse. A config file's schema errors
+ * are not kept here: `ConfigStore` reports them, so this source reads them
+ * only to decide whether the scope is invalid (#953).
+ */
+class ConfigFileScopeSource implements ScopeSource {
+  private cache: FileCacheEntry<ScopeConfig> | null = null;
+
+  constructor(
+    private readonly name: ScopeName,
+    private readonly path: string | null,
+    private readonly floorsWhenInvalid: boolean,
+    private readonly configFiles: ConfigFileSource,
+  ) {}
+
+  scope(): PolicyScope {
+    const { name, floorsWhenInvalid } = this;
+    if (this.path === null) {
+      return { name, floorsWhenInvalid, file: null, config: {} };
+    }
+    return {
+      name,
+      floorsWhenInvalid,
+      file: this.path,
+      config: this.load(this.path),
+    };
+  }
+
+  private load(path: string): ScopeConfig {
+    // Keyed on the stamp the reader parsed at, so the two caches cannot
+    // disagree about which version of the file this is.
+    const { stamp, config, issues } = this.configFiles.read(path);
+    if (this.cache?.stamp === stamp) {
+      return this.cache.value;
     }
 
-    const stamp = getFileStamp(this.projectGlobalConfigPath);
-    if (this.projectGlobalConfigCache?.stamp === stamp) {
-      return this.projectGlobalConfigCache.value;
-    }
-
-    const { config, issues } = loadUnifiedConfig(this.projectGlobalConfigPath);
-
-    // A present-but-rejected file yields issues (parse error or schema
-    // rejection); an absent file yields none. Fail closed on the former.
     const value: ScopeConfig = {
       permission: config.permission,
       ...(issues.length > 0 ? { invalid: true } : {}),
     };
 
-    this.projectGlobalConfigCache = { stamp, value };
+    this.cache = { stamp, value };
     return value;
   }
 
-  private loadScopeConfigFrom(
-    dir: string | null,
-    cache: Map<string, FileCacheEntry<ScopeConfig>>,
-    agentName?: string,
-  ): ScopeConfig {
-    if (!dir || !agentName) {
-      return {};
-    }
+  stamp(): string {
+    return this.path ? fileStamp(this.path) : "none";
+  }
 
-    const filePath = join(dir, `${agentName}.md`);
-    const stamp = getFileStamp(filePath);
-    const cached = cache.get(agentName);
+  resolvedPath(): ResolvedScopePath {
+    return {
+      name: this.name,
+      path: this.path,
+      exists: this.path ? existsSync(this.path) : false,
+    };
+  }
+}
+
+/**
+ * A scope held in the `permission:` block of an agent definition's
+ * frontmatter, one file per agent name under a directory.
+ */
+class AgentFileScopeSource implements ScopeSource {
+  /** Keyed by the agent's definition file. */
+  private readonly cache = new Map<string, FileCacheEntry<ScopeConfig>>();
+
+  constructor(
+    private readonly name: ScopeName,
+    private readonly dir: string | null,
+    private readonly floorsWhenInvalid: boolean,
+  ) {}
+
+  scope(agentName?: string): PolicyScope {
+    const { name, floorsWhenInvalid } = this;
+    const file = this.fileFor(agentName);
+    if (file === null) {
+      return { name, floorsWhenInvalid, file: null, config: {} };
+    }
+    return {
+      name,
+      floorsWhenInvalid,
+      file,
+      config: this.load(file),
+    };
+  }
+
+  /** The running agent's definition file, or `null` with no dir or agent. */
+  private fileFor(agentName?: string): string | null {
+    return this.dir && agentName ? join(this.dir, `${agentName}.md`) : null;
+  }
+
+  private load(filePath: string): ScopeConfig {
+    const stamp = fileStamp(filePath);
+    const cached = this.cache.get(filePath);
     if (cached?.stamp === stamp) {
       return cached.value;
     }
@@ -256,7 +387,7 @@ export class FilePolicyLoader implements PolicyLoader {
     // only a present-but-unreadable file fails closed.
     if (stamp === "missing") {
       const value: ScopeConfig = {};
-      cache.set(agentName, { stamp, value });
+      this.cache.set(filePath, { stamp, value });
       return value;
     }
 
@@ -282,81 +413,20 @@ export class FilePolicyLoader implements PolicyLoader {
       value = { invalid: true };
     }
 
-    cache.set(agentName, { stamp, value });
+    this.cache.set(filePath, { stamp, value });
     return value;
   }
 
-  loadAgentConfig(agentName?: string): ScopeConfig {
-    return this.loadScopeConfigFrom(
-      this.agentsDir,
-      this.agentConfigCache,
-      agentName,
-    );
+  stamp(agentName?: string): string {
+    const file = this.fileFor(agentName);
+    return file === null ? "none" : fileStamp(file);
   }
 
-  loadProjectAgentConfig(agentName?: string): ScopeConfig {
-    return this.loadScopeConfigFrom(
-      this.projectAgentsDir,
-      this.projectAgentConfigCache,
-      agentName,
-    );
-  }
-
-  // ── MCP server names ─────────────────────────────────────────────────
-
-  getConfiguredMcpServerNames(): readonly string[] {
-    if (this.configuredMcpServerNamesOverride) {
-      return this.configuredMcpServerNamesOverride;
-    }
-
-    const paths = this.projectMcpConfigPath
-      ? [this.globalMcpConfigPath, this.projectMcpConfigPath]
-      : [this.globalMcpConfigPath];
-    const stamp = paths
-      .map((path) => `${path}:${getFileStamp(path)}`)
-      .join("|");
-    if (this.configuredMcpServerNamesCache?.stamp === stamp) {
-      return this.configuredMcpServerNamesCache.value;
-    }
-
-    const value = getConfiguredMcpServerNamesFromPaths(paths);
-    this.configuredMcpServerNamesCache = { stamp, value };
-    return value;
-  }
-
-  // ── Cache stamp ───────────────────────────────────────────────────────
-
-  getCacheStamp(agentName?: string): string {
-    const agentStamp = agentName
-      ? getFileStamp(join(this.agentsDir, `${agentName}.md`))
-      : "missing";
-    const projectStamp = this.projectGlobalConfigPath
-      ? getFileStamp(this.projectGlobalConfigPath)
-      : "none";
-    const projectAgentStamp =
-      this.projectAgentsDir && agentName
-        ? getFileStamp(join(this.projectAgentsDir, `${agentName}.md`))
-        : "none";
-
-    return `${getFileStamp(this.globalConfigPath)}|${projectStamp}|${agentStamp}|${projectAgentStamp}`;
-  }
-
-  // ── Resolved paths ────────────────────────────────────────────────────
-
-  getResolvedPolicyPaths(): ResolvedPolicyPaths {
+  resolvedPath(): ResolvedScopePath {
     return {
-      globalConfigPath: this.globalConfigPath,
-      globalConfigExists: existsSync(this.globalConfigPath),
-      projectConfigPath: this.projectGlobalConfigPath,
-      projectConfigExists: this.projectGlobalConfigPath
-        ? existsSync(this.projectGlobalConfigPath)
-        : false,
-      agentsDir: this.agentsDir,
-      agentsDirExists: existsSync(this.agentsDir),
-      projectAgentsDir: this.projectAgentsDir,
-      projectAgentsDirExists: this.projectAgentsDir
-        ? existsSync(this.projectAgentsDir)
-        : false,
+      name: this.name,
+      path: this.dir,
+      exists: this.dir ? existsSync(this.dir) : false,
     };
   }
 }

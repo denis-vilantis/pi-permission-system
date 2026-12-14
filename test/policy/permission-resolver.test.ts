@@ -58,6 +58,7 @@ describe("PermissionResolver", () => {
 
       sessionRules.recordSessionApproval(
         SessionApproval.single("bash", "git *"),
+        "prompt",
       );
       resolver.resolve({
         kind: "tool",
@@ -80,7 +81,7 @@ describe("PermissionResolver", () => {
         state: "deny",
         toolName: "bash",
         source: "bash",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
         matchedPattern: "rm *",
       });
       const { resolver } = makeResolver(pm);
@@ -95,7 +96,7 @@ describe("PermissionResolver", () => {
         state: "deny",
         toolName: "bash",
         source: "bash",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
         matchedPattern: "rm *",
       });
     });
@@ -109,6 +110,7 @@ describe("PermissionResolver", () => {
 
       sessionRules.recordSessionApproval(
         SessionApproval.single("path", "src/*"),
+        "prompt",
       );
       resolver.resolve({
         kind: "access-path",
@@ -126,15 +128,13 @@ describe("PermissionResolver", () => {
           surface: "path_read",
           pattern: "src/*",
           action: "allow",
-          layer: "session",
-          origin: "session",
+          origin: { layer: "session", grantedBy: "prompt" },
         },
         {
           surface: "path_write",
           pattern: "src/*",
           action: "allow",
-          layer: "session",
-          origin: "session",
+          origin: { layer: "session", grantedBy: "prompt" },
         },
       ]);
     });
@@ -180,7 +180,7 @@ describe("PermissionResolver", () => {
         state: "deny",
         toolName: "external_directory",
         source: "special",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
         matchedPattern: "/tmp/*",
       });
       const { resolver } = makeResolver(pm);
@@ -212,6 +212,7 @@ describe("PermissionResolver", () => {
 
       sessionRules.recordSessionApproval(
         SessionApproval.single("external_directory", "/tmp/*"),
+        "prompt",
       );
 
       resolver.resolve({
@@ -256,7 +257,7 @@ describe("PermissionResolver", () => {
         state: "allow",
         toolName: "path",
         source: "special",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
         matchedPattern: "src/**",
       });
       const { resolver } = makeResolver(pm);
@@ -280,6 +281,7 @@ describe("PermissionResolver", () => {
       const { resolver } = makeResolver(pm, sessionRules);
       sessionRules.recordSessionApproval(
         SessionApproval.single("bash", "~/bin/x"),
+        "prompt",
       );
 
       resolver.resolve({
@@ -322,7 +324,12 @@ describe("PermissionResolver", () => {
     it("passes optional sessionRules as the second arg to check", () => {
       const { resolver, permissionManager } = makeResolver();
       const extraRules: Ruleset = [
-        { surface: "bash", pattern: "*", action: "allow", origin: "session" },
+        {
+          surface: "bash",
+          pattern: "*",
+          action: "allow",
+          origin: { layer: "session", grantedBy: "prompt" },
+        },
       ];
 
       resolver.checkPermission(
@@ -370,6 +377,74 @@ describe("PermissionResolver", () => {
     });
   });
 
+  describe("denyPatternsCoveredBy", () => {
+    it("delegates to permissionManager.denyPatternsCoveredBy", () => {
+      const pm = makePermissionManager();
+      vi.mocked(pm.denyPatternsCoveredBy).mockReturnValue([
+        "systemctl restart trader",
+      ]);
+      const { resolver } = makeResolver(pm);
+
+      const result = resolver.denyPatternsCoveredBy(
+        "bash",
+        ["systemctl restart *"],
+        "ops",
+      );
+
+      expect(pm.denyPatternsCoveredBy).toHaveBeenCalledWith(
+        "bash",
+        ["systemctl restart *"],
+        "ops",
+      );
+      expect(result).toEqual(["systemctl restart trader"]);
+    });
+
+    it("folds a bare family over its directional members, each deny once", () => {
+      const pm = makePermissionManager();
+      vi.mocked(pm.denyPatternsCoveredBy).mockImplementation((surface) =>
+        surface === "path_read"
+          ? ["/proj/src/keys/*"]
+          : surface === "path_write"
+            ? ["/proj/src/secrets/*", "/proj/src/keys/*"]
+            : [],
+      );
+      const { resolver } = makeResolver(pm);
+
+      const result = resolver.denyPatternsCoveredBy(
+        "path",
+        ["/proj/src/*"],
+        "ops",
+      );
+
+      expect(result).toEqual(["/proj/src/keys/*", "/proj/src/secrets/*"]);
+      expect(pm.denyPatternsCoveredBy).toHaveBeenCalledTimes(2);
+      expect(pm.denyPatternsCoveredBy).toHaveBeenCalledWith(
+        "path_read",
+        ["/proj/src/*"],
+        "ops",
+      );
+      expect(pm.denyPatternsCoveredBy).toHaveBeenCalledWith(
+        "path_write",
+        ["/proj/src/*"],
+        "ops",
+      );
+    });
+
+    it("asks a directional member once, unfolded", () => {
+      const pm = makePermissionManager();
+      const { resolver } = makeResolver(pm);
+
+      resolver.denyPatternsCoveredBy("external_directory_write", ["/tmp/*"]);
+
+      expect(pm.denyPatternsCoveredBy).toHaveBeenCalledTimes(1);
+      expect(pm.denyPatternsCoveredBy).toHaveBeenCalledWith(
+        "external_directory_write",
+        ["/tmp/*"],
+        undefined,
+      );
+    });
+  });
+
   describe("resolve — surface-family fold", () => {
     /** A manager whose verdict is keyed by the surface it is asked about. */
     function makeSurfaceKeyedManager(
@@ -380,7 +455,7 @@ describe("PermissionResolver", () => {
         state: bySurface[intent.surface] ?? "ask",
         toolName: intent.surface,
         source: "special",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
         matchedPattern: `${intent.surface}-pattern`,
       }));
       return pm;
@@ -426,7 +501,7 @@ describe("PermissionResolver", () => {
         state: "deny",
         toolName: "path_write",
         source: "special",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
         matchedPattern: "path_write-pattern",
       });
     });
@@ -471,7 +546,7 @@ describe("PermissionResolver", () => {
         state: "ask",
         toolName: intent.surface,
         source: "special",
-        origin: "builtin",
+        origin: { layer: "default" },
       }));
       const { resolver } = makeResolver(pm);
 
@@ -488,7 +563,7 @@ describe("PermissionResolver", () => {
       const pm = makeSurfaceKeyedManager({});
       const sessionRules = new SessionRules();
       const { resolver } = makeResolver(pm, sessionRules);
-      sessionRules.approve("path", "/tmp/*");
+      sessionRules.approve("path", "/tmp/*", "prompt");
 
       resolver.resolve({
         kind: "path-values",

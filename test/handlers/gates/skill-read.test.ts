@@ -25,6 +25,7 @@ function makeSkillEntry(
     description: "Research skills",
     location: "/skills/librarian/SKILL.md",
     state: "ask",
+    origin: { layer: "config", scope: "global", file: "/global.json" },
     normalizedLocation: "/skills/librarian/SKILL.md",
     normalizedBaseDir: "/skills/librarian",
     ...overrides,
@@ -83,7 +84,10 @@ describe("describeSkillReadGate", () => {
     ]);
     expect(result).not.toBeNull();
     const desc = result!;
-    expect(desc.preResolved).toEqual({ state: "ask" });
+    expect(desc.preResolved).toEqual({
+      state: "ask",
+      origin: { layer: "config", scope: "global", file: "/global.json" },
+    });
   });
 
   it("returns GateDescriptor with preResolved.state matching skill entry state (allow)", () => {
@@ -92,7 +96,10 @@ describe("describeSkillReadGate", () => {
     ]);
     expect(result).not.toBeNull();
     const desc = result!;
-    expect(desc.preResolved).toEqual({ state: "allow" });
+    expect(desc.preResolved).toEqual({
+      state: "allow",
+      origin: { layer: "config", scope: "global", file: "/global.json" },
+    });
   });
 
   it("returns GateDescriptor with preResolved.state matching skill entry state (deny)", () => {
@@ -101,7 +108,34 @@ describe("describeSkillReadGate", () => {
     ]);
     expect(result).not.toBeNull();
     const desc = result!;
-    expect(desc.preResolved).toEqual({ state: "deny" });
+    expect(desc.preResolved).toEqual({
+      state: "deny",
+      origin: { layer: "config", scope: "global", file: "/global.json" },
+    });
+  });
+
+  it("carries the floor that rewrote the rule the skill entry resolved to", () => {
+    const result = describeSkillReadGate(makeTcc(), normalizer, () => [
+      makeSkillEntry({ state: "ask", ruleFloor: "fail-closed" }),
+    ]);
+    expect(result?.preResolved).toEqual({
+      state: "ask",
+      origin: { layer: "config", scope: "global", file: "/global.json" },
+      ruleFloor: "fail-closed",
+    });
+  });
+
+  it("carries the origin of the rule the skill entry resolved to", () => {
+    const result = describeSkillReadGate(makeTcc(), normalizer, () => [
+      makeSkillEntry({
+        state: "ask",
+        origin: { layer: "config", scope: "project", file: "/project.json" },
+      }),
+    ]);
+    expect(result?.preResolved).toEqual({
+      state: "ask",
+      origin: { layer: "config", scope: "project", file: "/project.json" },
+    });
   });
 
   it("decision surface is 'skill' and decision value is the skill name", () => {

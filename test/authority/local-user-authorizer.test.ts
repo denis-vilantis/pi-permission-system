@@ -447,6 +447,41 @@ describe("LocalUserAuthorizer", () => {
       );
     });
 
+    it("names every pattern of a forwarded bash chain's grants in the scope label", async () => {
+      const { deps, decisionFn } = makeDeps();
+      const authorizer = new LocalUserAuthorizer(deps);
+
+      await authorizer.authorize(
+        makeDetails({
+          toolName: "bash",
+          command: "cd sub",
+          forwarding: {
+            requesterAgentName: "Explore",
+            requesterSessionId: "child-session",
+          },
+          sessionApproval: {
+            grants: [
+              { surface: "bash", pattern: "cd sub*" },
+              { surface: "bash", pattern: "npm test*" },
+            ],
+          },
+        }),
+      );
+
+      expect(decisionFn).toHaveBeenCalledWith(
+        expect.anything(),
+        "Permission Required (Subagent)",
+        expect.anything(),
+        {
+          sessionScope: {
+            subagentLabel: "This subagent ('Explore') only",
+            servingSessionLabel:
+              'The whole session — allow bash "cd sub*", "npm test*" for parent and all subagents',
+          },
+        },
+      );
+    });
+
     it("offers no sessionScope for a forwarded ask without a suggestion", async () => {
       const { deps, decisionFn } = makeDeps();
       const authorizer = new LocalUserAuthorizer(deps);
@@ -539,6 +574,100 @@ describe("LocalUserAuthorizer", () => {
         expect.any(String),
         expect.anything(),
         undefined,
+      );
+    });
+  });
+
+  describe("covered denies", () => {
+    /** Assert the options an ask with these details reaches the dialog with. */
+    async function expectOptionsFor(
+      overrides: Partial<PromptPermissionDetails>,
+      expected: unknown,
+    ) {
+      const { deps, decisionFn } = makeDeps();
+      await new LocalUserAuthorizer(deps).authorize(makeDetails(overrides));
+      expect(decisionFn).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(String),
+        expect.anything(),
+        expected,
+      );
+    }
+
+    it("names each width's own denies on a directional ask's two rows", async () => {
+      await expectOptionsFor(
+        {
+          sessionApproval: {
+            grants: [{ surface: "path_read", pattern: "/proj/src/*" }],
+          },
+          coveredDenies: {
+            proven: [],
+            family: ["src/secrets/*"],
+          },
+        },
+        {
+          sessionLabel: 'Yes, allow reads to "/proj/src/*" for this session',
+          sessionWidth: {
+            label:
+              'Yes, allow reads and writes to "/proj/src/*" for this session (config denies "src/secrets/*")',
+          },
+        },
+      );
+    });
+
+    it("names the proven denies on both rows when the proven row narrowed", async () => {
+      await expectOptionsFor(
+        {
+          sessionApproval: {
+            grants: [{ surface: "path_write", pattern: "/proj/src/a.ts" }],
+          },
+          coveredDenies: {
+            proven: ["/proj/src/secrets/*"],
+            family: ["/proj/src/secrets/*", "/proj/src/keys/*"],
+          },
+        },
+        {
+          sessionLabel:
+            'Yes, allow writes to "/proj/src/a.ts" for this session (config denies "/proj/src/secrets/*")',
+          sessionWidth: {
+            label:
+              'Yes, allow reads and writes to "/proj/src/a.ts" for this session (config denies "/proj/src/secrets/*", "/proj/src/keys/*")',
+          },
+        },
+      );
+    });
+
+    it("names the proven denies on an undirected path ask's label", async () => {
+      await expectOptionsFor(
+        {
+          sessionApproval: {
+            grants: [{ surface: "path", pattern: "/proj/src/a.ts" }],
+          },
+          coveredDenies: {
+            proven: ["/proj/src/secrets/*"],
+            family: ["/proj/src/secrets/*"],
+          },
+        },
+        {
+          sessionLabel:
+            'Yes, allow access to "/proj/src/a.ts" for this session (config denies "/proj/src/secrets/*")',
+        },
+      );
+    });
+
+    it("keeps a gate-supplied label verbatim", async () => {
+      await expectOptionsFor(
+        {
+          sessionLabel: 'Yes, allow write "/proj/src/a.ts" for this session',
+          sessionApproval: {
+            grants: [{ surface: "write", pattern: "/proj/src/a.ts" }],
+          },
+          coveredDenies: {
+            proven: ["/proj/src/secrets/*"],
+            family: ["/proj/src/secrets/*"],
+          },
+        },
+        { sessionLabel: 'Yes, allow write "/proj/src/a.ts" for this session' },
       );
     });
   });

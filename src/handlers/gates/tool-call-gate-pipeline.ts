@@ -5,27 +5,28 @@ import {
   type ShellInvocation,
 } from "#src/access-intent/tool-kind";
 import type { DeclaredCommandEffects } from "#src/config/command-effects-config";
-import type {
-  BashWrappersConfig,
-  ShellToolsConfig,
-} from "#src/config/config-schema";
+import type { ShellToolsConfig } from "#src/config/config-schema";
 import type { SkillPromptEntry } from "#src/exposure/skill-prompt-sanitizer";
 import type { PathNormalizer } from "#src/path/path-normalizer";
 import type { InfrastructureReadScope } from "#src/path/pi-infrastructure-read";
-import type { ScopedPermissionResolver } from "#src/policy/permission-resolver";
+import type {
+  DenyCoverage,
+  ScopedPermissionResolver,
+} from "#src/policy/permission-resolver";
 import type { ToolAccessExtractorLookup } from "#src/tool-input/tool-access-extractor-registry";
 import type { ToolInputFormatterLookup } from "#src/tool-input/tool-input-formatter-registry";
 import {
   ToolPreviewFormatter,
   type ToolPreviewFormatterOptions,
 } from "#src/tool-input/tool-preview-formatter";
-import type { PermissionCheckResult } from "#src/types";
+import type { DeepReadonly, PermissionCheckResult } from "#src/types";
 import { resolveBashCommandCheck } from "./bash-command";
 import { describeBashExternalDirectoryGate } from "./bash-external-directory";
 import { describeBashPathGate } from "./bash-path";
 import { type GateResult, orderDenyFirst } from "./descriptor";
 import { describeExternalDirectoryGate } from "./external-directory";
 import { describePathGate } from "./path";
+import { PathSessionSuggester } from "./path-session-suggester";
 import type { GateRunner } from "./runner";
 import { describeSkillReadGate } from "./skill-read";
 import { describeToolGate, type ToolPathAccess } from "./tool";
@@ -55,19 +56,22 @@ export interface ToolCallGateInputs {
    * are set. Consulted by {@link resolveShellInvocation} so an aliased shell
    * tool is gated through the bash stack at parity with native `bash` (#574).
    */
-  getShellToolAliases(): ShellToolsConfig | undefined;
+  getShellToolAliases(): DeepReadonly<ShellToolsConfig> | undefined;
   /**
    * The user's `commandEffects` declarations, scope stamped, so a declared
    * command's path operands route by their declared effect.
    */
   getCommandEffects(): DeclaredCommandEffects;
-  /**
-   * The configured command wrappers (`bashWrappers`), or `undefined` when none
-   * are set. Relayed into the single `BashProgram.parse` so the wrapper
-   * vocabulary and floor declarations reach every bash gate and the advisory
-   * query alike.
-   */
-  getBashWrappers(): BashWrappersConfig | undefined;
+}
+
+/** The pipeline's optional collaborators, each absent when nothing registered one. */
+interface ToolCallGatePipelineOptions {
+  /** Formatters other extensions registered for their tools' previews. */
+  formatters?: ToolInputFormatterLookup;
+  /** Extractors other extensions registered for their tools' paths. */
+  extractors?: ToolAccessExtractorLookup;
+  /** The policy's deny coverage, for deny-aware bash and path suggestions. */
+  denyCoverage?: DenyCoverage;
 }
 
 /**
@@ -86,8 +90,7 @@ export class ToolCallGatePipeline {
   constructor(
     private readonly resolver: ScopedPermissionResolver,
     private readonly inputs: ToolCallGateInputs,
-    private readonly customFormatters?: ToolInputFormatterLookup,
-    private readonly customExtractors?: ToolAccessExtractorLookup,
+    private readonly options: ToolCallGatePipelineOptions = {},
   ) {}
 
   async evaluate(
@@ -108,16 +111,20 @@ export class ToolCallGatePipeline {
       ? await BashProgram.parse(shell.command, normalizer, {
           workdir: shell.workdir,
           commandEffects: this.inputs.getCommandEffects(),
-          wrappers: this.inputs.getBashWrappers(),
         })
       : null;
 
     const formatter = new ToolPreviewFormatter(
       this.inputs.getToolPreviewLimits(),
-      this.customFormatters,
+      this.options.formatters,
     );
 
     const infraScope = this.inputs.getInfrastructureReadScope();
+    const suggester = new PathSessionSuggester(
+      normalizer,
+      this.options.denyCoverage,
+      tcc.agentName ?? undefined,
+    );
 
     const gateProducers: Array<() => GateResult | Promise<GateResult>> = [
       () =>
@@ -125,14 +132,17 @@ export class ToolCallGatePipeline {
           this.inputs.getActiveSkillEntries(),
         ),
       () =>
-        describePathGate(tcc, this.resolver, normalizer, this.customExtractors),
+        describePathGate(tcc, this.resolver, normalizer, {
+          extractors: this.options.extractors,
+          suggester,
+        }),
       () =>
         describeExternalDirectoryGate(
           tcc,
           infraScope,
           this.resolver,
           normalizer,
-          this.customExtractors,
+          { extractors: this.options.extractors, suggester },
         ),
       () =>
         describeBashExternalDirectoryGate(
@@ -140,22 +150,22 @@ export class ToolCallGatePipeline {
           bashProgram,
           this.resolver,
           normalizer,
+          { suggester },
         ),
-      () => describeBashPathGate(tcc, bashProgram, this.resolver, normalizer),
+      () => describeBashPathGate(tcc, bashProgram, this.resolver, suggester),
       () => {
         const { toolCheck, pathAccess } = this.resolvePerToolCheck(
           tcc,
           shell,
           bashProgram,
           normalizer,
+          suggester,
         );
-        const toolDescriptor = describeToolGate(
-          tcc,
-          toolCheck,
-          formatter,
+        const toolDescriptor = describeToolGate(tcc, toolCheck, formatter, {
           pathAccess,
           shell,
-        );
+          denyCoverage: this.options.denyCoverage,
+        });
         toolDescriptor.preCheck = toolCheck;
         return toolDescriptor;
       },
@@ -189,14 +199,16 @@ export class ToolCallGatePipeline {
    * raw `tool` intent the manager normalizes.
    *
    * Returns the resolved path alongside the check, already paired with the
-   * session scope approving it grants — derived here, where the normalizer
-   * lives, rather than inside the gate (#655).
+   * session scope approving it grants and the config denies a directory scope
+   * would cover — derived here, where the normalizer lives, rather than inside
+   * the gate (#655).
    */
   private resolvePerToolCheck(
     tcc: ToolCallContext,
     shell: ShellInvocation | null,
     bashProgram: BashProgram | null,
     normalizer: PathNormalizer,
+    suggester: PathSessionSuggester,
   ): { toolCheck: PermissionCheckResult; pathAccess?: ToolPathAccess } {
     if (shell) {
       if (bashProgram) {
@@ -225,10 +237,14 @@ export class ToolCallGatePipeline {
     const filePath = getPathBearingToolPath(tcc.toolName, tcc.input);
     if (filePath !== null) {
       const accessPath = normalizer.forToolPath(tcc.toolName, filePath);
+      const { approval, coveredDenies } = suggester.suggest([
+        { surface: tcc.toolName, path: accessPath },
+      ]);
       return {
         pathAccess: {
           path: accessPath,
-          approvalPatterns: normalizer.approvalPatternsFor(accessPath),
+          approvalPatterns: approval.grants.map(({ pattern }) => pattern),
+          coveredDenies: coveredDenies.proven,
         },
         toolCheck: this.resolver.resolve({
           kind: "access-path",

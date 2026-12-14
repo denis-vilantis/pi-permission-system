@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock node:fs so realpathSync (used by canonicalizePath) is controllable.
 // Default implementation is identity — lexical tests are unaffected.
-const realpathSync = vi.hoisted(() =>
-  vi.fn<(path: string) => string>((p) => p),
-);
+const realpathSync = vi.hoisted(() => {
+  const fn = vi.fn<(path: string) => string>((p) => p);
+  // `native` is the same spy, so the POSIX canonicalizer is controlled too.
+  return Object.assign(fn, { native: fn });
+});
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return {
@@ -18,6 +20,7 @@ import { AccessPath } from "#src/access-intent/access-path";
 import type { GateDescriptor } from "#src/handlers/gates/descriptor";
 import { isGateDescriptor } from "#src/handlers/gates/descriptor";
 import { describePathGate } from "#src/handlers/gates/path";
+import { PathSessionSuggester } from "#src/handlers/gates/path-session-suggester";
 import type { ToolCallContext } from "#src/handlers/gates/types";
 import {
   pathFlavorForPlatform,
@@ -28,6 +31,7 @@ import { PathNormalizer } from "#src/path/path-normalizer";
 
 import {
   makeGateCheckResult as makeCheckResult,
+  makeDenyCoverage,
   makeResolver,
 } from "#test/helpers/gate-fixtures";
 
@@ -93,7 +97,7 @@ describe("describePathGate", () => {
         state: "ask",
         matchedPattern: undefined,
         source: "special",
-        origin: "builtin",
+        origin: { layer: "default" },
       }),
     );
     const result = describePathGate(makeTcc(), resolver, normalizer);
@@ -106,7 +110,7 @@ describe("describePathGate", () => {
         state: "ask",
         matchedPattern: "*.env",
         source: "special",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
       }),
     );
     const result = describePathGate(makeTcc(), resolver, normalizer);
@@ -283,6 +287,45 @@ describe("describePathGate", () => {
   });
 });
 
+describe("describePathGate — a session grant that would cover a config deny", () => {
+  const ask = makeResolver(
+    makeCheckResult({ state: "ask", matchedPattern: "/test/project/*" }),
+  );
+  const tcc = makeTcc({ input: { path: "/test/project/src/a.ts" } });
+
+  it("grants the exact path and carries the deny for the label", () => {
+    const suggester = new PathSessionSuggester(
+      normalizer,
+      makeDenyCoverage({
+        path_read: {
+          "/test/project/src/*": ["/test/project/src/secrets/*"],
+        },
+      }),
+    );
+
+    const desc = describePathGate(tcc, ask, normalizer, {
+      suggester,
+    }) as GateDescriptor;
+
+    expect(desc.sessionApproval?.grants).toStrictEqual([
+      { surface: "path_read", pattern: "/test/project/src/a.ts" },
+    ]);
+    expect(desc.promptDetails.coveredDenies).toStrictEqual({
+      proven: ["/test/project/src/secrets/*"],
+      family: [],
+    });
+  });
+
+  it("carries no covered denies when the directory grant covers none", () => {
+    const desc = describePathGate(tcc, ask, normalizer) as GateDescriptor;
+
+    expect(desc.sessionApproval?.grants).toStrictEqual([
+      { surface: "path_read", pattern: "/test/project/src/*" },
+    ]);
+    expect(desc.promptDetails).not.toHaveProperty("coveredDenies");
+  });
+});
+
 // Home-relative path characterization (#350) ──────────────────────────────
 //
 // The gate passes the raw path to the resolver; home expansion is handled
@@ -410,7 +453,7 @@ describe("describePathGate — extension and MCP tools (#352)", () => {
       makeTcc({ toolName: "ffgrep", input: { target: "/etc/passwd" } }),
       resolver,
       normalizer,
-      extractorLookup("ffgrep", "target"),
+      { extractors: extractorLookup("ffgrep", "target") },
     );
     expect(resolver.resolve).toHaveBeenCalledWith({
       kind: "access-path",

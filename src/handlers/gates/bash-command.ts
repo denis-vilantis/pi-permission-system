@@ -2,9 +2,14 @@ import type {
   BashCommand,
   WrapperKind,
 } from "#src/access-intent/bash/command-enumeration";
+import { firstExecutedCommandDeny } from "#src/policy/executed-command-deny";
 import type { ScopedPermissionResolver } from "#src/policy/permission-resolver";
 import { pickMostRestrictive } from "#src/policy/restrictiveness";
-import type { PermissionCheckResult } from "#src/types";
+import type {
+  ExecutedBashCommand,
+  FloorExemption,
+  PermissionCheckResult,
+} from "#src/types";
 
 /**
  * Resolve the bash command-pattern decision for a (possibly chained) command.
@@ -29,25 +34,16 @@ import type { PermissionCheckResult } from "#src/types";
  * prefix/exec wrapper (`sudo`/`env`/`xargs`/`find -exec`/…, #490) — to keep it
  * from riding a permissive rule; an explicit `deny`/`ask` on the wrapper is left
  * untouched (`deny > ask > allow`). A wrapper the enumerator marked exempt is
- * decided by the command it runs instead, or by its own rule when it names no
- * command (a bare `env`).
+ * decided by the command it runs instead, in that command's own spellings, or
+ * by its own rule when it names no command (a bare `env`).
+ *
+ * Whatever the wrapper's own rule or a session grant says, a rule that denies
+ * the command a wrapper unit runs denies the unit (#1164): the enumerator gives
+ * the unit that command's units, and only a `deny` is read from them, so the
+ * check can tighten and never relieve.
  *
  * A trivially-empty command (an empty, whitespace-only, or comment-only line)
  * has genuinely nothing to gate, so the whole `command` is resolved as before.
- *
- * A statement that runs no command of its own (an assignment, a declaration, or
- * `unset`) is dropped from the fold when the only rule that matched its text is
- * the bash catch-all or the universal default (ADR 0013, amendment of
- * 2026-12-14): the catch-all names commands, and there is no command here to
- * approve. A unit hosting computed arithmetic, carrying a parse failure, or
- * recovered from a salvaged region is never dropped. A call whose every unit is
- * relieved is `allow`ed, recorded as `runs-nothing`; an explicit pattern on the
- * statement's text still decides.
- *
- * A unit holding arithmetic evaluation of a computed value has its `allow`
- * floored to `ask` (`<computed-arithmetic>`), because arithmetic re-parses its
- * operand as shell: `x='a[$(rm y)]'; echo $((x))` runs the carried code with no
- * substitution node for the walk to find.
  *
  * When the *primary* parse matched nothing, the whole command string is the
  * only surface an explicit `deny` can reach, so it is resolved first and a
@@ -94,7 +90,7 @@ const UNPARSEABLE_COMMAND_SENTINEL = "<unparseable-bash-command>";
  * The synthetic `matchedPattern` recorded when a unit's arithmetic evaluation
  * could run code the walk cannot see, so its `allow` is floored to `ask`.
  */
-const COMPUTED_ARITHMETIC_SENTINEL = "<computed-arithmetic>";
+export const COMPUTED_ARITHMETIC_SENTINEL = "<computed-arithmetic>";
 
 /**
  * The synthetic `matchedPattern` recorded when the whole call is statements that
@@ -125,11 +121,17 @@ export function resolveBashCommandCheck(
       return whole;
     }
     if (commands.length === 0) {
+      // Like a wrapper floor, the floor keeps the origin of the rule it
+      // overrides, and any fail-closed floor on it: here, the rule the whole
+      // command resolved to.
       return {
         state: "ask",
         toolName: "bash",
         source: "bash",
-        origin: "builtin",
+        origin: whole.origin,
+        ...(whole.ruleFloor === undefined
+          ? {}
+          : { ruleFloor: whole.ruleFloor }),
         command,
         matchedPattern: UNPARSEABLE_COMMAND_SENTINEL,
         floor: UNPARSEABLE_COMMAND_SENTINEL,
@@ -137,19 +139,20 @@ export function resolveBashCommandCheck(
     }
   }
 
-  const results = commands.map((cmd) =>
+  const units = commands.map((cmd) =>
     resolveCommandUnit(cmd, command, agentName, resolver),
   );
-  const gating = results.filter((result, index) => {
+  const gating = units.filter((unit, index) => {
     const cmd = commands[index];
-    return cmd === undefined || !runsNothingOnCatchAll(cmd, result);
+    return cmd === undefined || !runsNothingOnCatchAll(cmd, unit.check);
   });
+  const checks = gating.map((unit) => unit.check);
   const winner =
-    pickMostRestrictive(gating) ??
-    (gating.length === 0 && results.length > 0
+    pickMostRestrictive(checks) ??
+    (gating.length === 0 && units.length > 0
       ? runsNothingAllow(command)
       : resolveOnBashSurface(command, [], agentName, resolver));
-  return withAskingUnits(withChainFloor(winner, gating), gating);
+  return withAskingUnits(withChainFloor(winner, checks), gating);
 }
 
 /**
@@ -181,7 +184,7 @@ function isCatchAllAsk(result: PermissionCheckResult): boolean {
   if (result.state !== "ask") return false;
   return (
     result.matchedPattern === "*" ||
-    (result.matchedPattern === undefined && result.origin === "builtin")
+    (result.matchedPattern === undefined && result.origin.layer === "default")
   );
 }
 
@@ -197,10 +200,34 @@ function runsNothingAllow(command: string): PermissionCheckResult {
     state: "allow",
     toolName: "bash",
     source: "bash",
-    origin: "builtin",
+    origin: { layer: "default" },
     command,
     matchedPattern: RUNS_NOTHING_SENTINEL,
   };
+}
+
+/**
+ * One unit's verdict, and the spellings of the command that verdict names
+ * (`check.command`).
+ *
+ * The two travel together because a site can replace `check.command`, and the
+ * spellings describe one text only: a site that changes the command decides
+ * its spellings in the same expression, so they can never ride beside a text
+ * they do not spell.
+ *
+ * The commands the unit runs ride beside them, empty for a unit that runs
+ * none: they are what the unit's text runs, and still run under any command a
+ * site names in its place, so a site that replaces `command` states whether to
+ * keep them.
+ *
+ * So does the floor the unit's `allow` takes, whatever its verdict: a fact of
+ * the parse, which a site that rebuilds the unit states as well.
+ */
+interface ResolvedUnit {
+  check: PermissionCheckResult;
+  spellings: readonly string[];
+  executedCommands: readonly ExecutedBashCommand[];
+  allowFloor: string | undefined;
 }
 
 /**
@@ -208,19 +235,34 @@ function runsNothingAllow(command: string): PermissionCheckResult {
  *
  * The winner names one command, but a forwarded ask's answer approves the
  * whole tool call, so the serving node has to judge every unit the child could
- * not resolve, each with its own floor (#1030). A unit the child's rules or
- * the session allowed stays home.
+ * not resolve (#1030), in the spellings the child matched it in, which only
+ * the child's parse can produce (#1019). A wrapper unit also carries the
+ * commands it runs, which only the child's parse can produce either, so a
+ * serving deny on one of them denies the unit (#1176). A unit the child's
+ * rules or the session allowed stays home.
+ *
+ * Each unit names the floor its `allow` takes, whatever rule the child asked
+ * on: the serving node's own rule may allow what the child's asked about, and
+ * without the floor that `allow` would approve a wrapper or a partly parsed
+ * command the serving node's own gate floors.
  */
 function withAskingUnits(
   winner: PermissionCheckResult,
-  results: readonly PermissionCheckResult[],
+  units: readonly ResolvedUnit[],
 ): PermissionCheckResult {
   if (winner.state !== "ask") return winner;
-  const askingUnits = results
-    .filter((result) => result.state === "ask")
-    .map((result) => ({
-      command: result.command ?? "",
-      ...(result.floor === undefined ? {} : { floor: result.floor }),
+  const askingUnits = units
+    .filter(({ check }) => check.state === "ask")
+    .map(({ check, spellings, executedCommands, allowFloor }) => ({
+      command: check.command ?? "",
+      ...(spellings.length === 0 ? {} : { spellings: [...spellings] }),
+      ...(check.matchedPattern === undefined
+        ? {}
+        : { matchedPattern: check.matchedPattern }),
+      ...(allowFloor === undefined ? {} : { floor: allowFloor }),
+      ...(executedCommands.length === 0
+        ? {}
+        : { executedCommands: [...executedCommands] }),
     }));
   return askingUnits.length === 0 ? winner : { ...winner, askingUnits };
 }
@@ -245,38 +287,99 @@ function withChainFloor(
 }
 
 /**
- * Resolve one command unit of the chain: its own `bash`-surface rule, floored
- * where the enumerator established a reason to floor it, then tagged with the
- * facts the prompt and the session-approval suggestion read off the winner.
+ * Resolve one command unit of the chain: its own `bash`-surface rule, denied
+ * when a rule denies the command a wrapper unit runs, otherwise floored where
+ * the enumerator established a reason to floor it, then tagged with the facts
+ * the prompt and the session-approval suggestion read off the winner.
+ *
+ * Paired with the unit's spellings: a plain unit and a wrapper unit both keep
+ * the unit's own text as `command`, so its spellings still apply.
  */
 function resolveCommandUnit(
   cmd: BashCommand,
   command: string,
   agentName: string | undefined,
   resolver: ScopedPermissionResolver,
-): PermissionCheckResult {
+): ResolvedUnit {
   const base = resolveOnBashSurface(
     cmd.text,
     cmd.spellings ?? [],
     agentName,
     resolver,
   );
-  const wrapperKind = cmd.wrapperKind;
-  const consultsWrapperFloor =
-    wrapperKind !== undefined &&
-    !isSessionGrant(base) &&
-    (base.state === "allow" ||
-      (cmd.wrapperFloor === "inherit" &&
-        base.state === "ask" &&
-        base.matchedPattern === "*"));
-  const floored = consultsWrapperFloor
-    ? resolveWrapperUnit(cmd, wrapperKind, base, agentName, resolver)
-    : base;
-  const unparsed = floorUnparsedUnit(cmd, command, floored);
-  const arithmetic = floorArithmeticUnit(cmd, unparsed);
+  const executedCommands = executedCommandsOf(cmd);
+  const denied =
+    base.state === "deny"
+      ? undefined
+      : firstExecutedCommandDeny(executedCommands, agentName, resolver);
+  const decided = denied
+    ? { ...denied, command: cmd.text }
+    : resolveWrapperUnit(cmd, base, agentName, resolver);
+  const unit = floorArithmeticUnit(cmd, {
+    ...floorUnparsedUnit(cmd, command, {
+      check: decided,
+      spellings: cmd.spellings ?? [],
+      executedCommands,
+      allowFloor: allowFloorOf(cmd),
+    }),
+  });
+  return { ...unit, check: tagWithUnitFacts(cmd, unit.check) };
+}
+
+/**
+ * Floor a unit holding arithmetic evaluation of a computed value, so an `allow`
+ * cannot ride a rule that matched its command name.
+ *
+ * Arithmetic re-parses its operand as shell: `x='a[$(rm y)]'` in the same
+ * command, then `echo $((x))`, runs `rm y` with no substitution node anywhere
+ * for the walk to find. Every other floor keeps an explicit `deny`/`ask`, and so
+ * does this one: an explicit pattern's ask is untouched, a session grant is
+ * never floored (the user approved this exact command), and only an `allow` or
+ * a catch-all `ask` takes the `<computed-arithmetic>` reason.
+ */
+function floorArithmeticUnit(
+  cmd: BashCommand,
+  resolved: ResolvedUnit,
+): ResolvedUnit {
+  const { check } = resolved;
+  if (!cmd.arithmeticHost || isSessionGrant(check)) return resolved;
+  if (check.state !== "allow" && !isCatchAllAsk(check)) return resolved;
+  return { ...resolved, check: floorToAsk(check, COMPUTED_ARITHMETIC_SENTINEL) };
+}
+
+/**
+ * The commands a wrapper unit runs, as the enumerator gave them
+ * (`executedCommandUnits`), in the shape `firstExecutedCommandDeny` reads.
+ *
+ * A deny among them overrides the wrapper's own `allow` or `ask` and a session
+ * grant alike: a config deny outranks the session layer, and the commands
+ * resolve through that same rule. Only the facts a deny reads are kept, and an
+ * empty list is left out rather than carried, so a node states only what it
+ * has.
+ */
+function executedCommandsOf(cmd: BashCommand): ExecutedBashCommand[] {
+  return (cmd.executedCommandUnits ?? []).map((unit) => {
+    const spellings = unit.spellings ?? [];
+    const executedCommands = executedCommandsOf(unit);
+    return {
+      command: unit.text,
+      ...(spellings.length === 0 ? {} : { spellings: [...spellings] }),
+      ...(executedCommands.length === 0 ? {} : { executedCommands }),
+    };
+  });
+}
+
+/**
+ * Tag a unit's check with the facts the prompt reads off the winner: the
+ * execution context of a nested command, and the command a wrapper runs.
+ */
+function tagWithUnitFacts(
+  cmd: BashCommand,
+  check: PermissionCheckResult,
+): PermissionCheckResult {
   const contextual = cmd.context
-    ? { ...arithmetic, commandContext: cmd.context }
-    : arithmetic;
+    ? { ...check, commandContext: cmd.context }
+    : check;
   return cmd.executedUnit === undefined
     ? contextual
     : { ...contextual, executedUnit: cmd.executedUnit };
@@ -302,45 +405,46 @@ function resolveCommandUnit(
  * A session grant is never floored: the user approved this exact command, and
  * an `ask` carrying it would tie with a sibling unit's real ask and could
  * approve the whole chain through `GateRunner`'s session fast path (#1033).
+ *
+ * Naming the whole command drops the unit's spellings: they spell the unit's
+ * text, and no unit owns the whole command line. It keeps the commands the unit
+ * runs, which still run under the whole command and are read only for a deny.
  */
 function floorUnparsedUnit(
   cmd: BashCommand,
   command: string,
-  resolved: PermissionCheckResult,
-): PermissionCheckResult {
+  resolved: ResolvedUnit,
+): ResolvedUnit {
+  const { check } = resolved;
   if (
     !cmd.parseUnresolved ||
-    resolved.state !== "allow" ||
-    isSessionGrant(resolved)
+    check.state !== "allow" ||
+    isSessionGrant(check)
   ) {
     return resolved;
   }
-  return { ...floorToAsk(resolved, UNPARSED_SUBTREE_SENTINEL), command };
+  return {
+    check: { ...floorToAsk(check, UNPARSED_SUBTREE_SENTINEL), command },
+    spellings: [],
+    executedCommands: resolved.executedCommands,
+    allowFloor: resolved.allowFloor,
+  };
 }
 
 /**
- * Floor a unit holding arithmetic evaluation of a computed value, so an `allow`
- * cannot ride a rule that matched its command name.
+ * The floor `cmd`'s `allow` takes wherever it is resolved, decided by the
+ * parse alone: a covered wrapper's floor, else the unresolved-subtree floor
+ * for a unit the parse could not resolve, else none.
  *
- * Arithmetic re-parses its operand as shell: `x='a[$(rm y)]'` in the same
- * command, then `echo $((x))`, runs `rm y` with no substitution node anywhere
- * for the walk to find. Every other floor keeps an explicit `deny`/`ask`, and so
- * does this one: only an `allow` is raised, and a session grant is never floored
- * (the user approved this exact command).
- *
- * A catch-all `ask` is rewritten to name the same reason, so the prompt says why
- * rather than showing a bare `*`: a statement that hosts arithmetic is kept out
- * of the relief (`runsNothingOnCatchAll`) and this is what the user then reads.
+ * Equal to the floor the gate raises whenever it raises one, since both read
+ * {@link wrapperAllowOf} and `parseUnresolved`; it differs only in being
+ * named for a unit whose own rule did not allow.
  */
-function floorArithmeticUnit(
-  cmd: BashCommand,
-  resolved: PermissionCheckResult,
-): PermissionCheckResult {
-  if (!cmd.arithmeticHost || isSessionGrant(resolved)) return resolved;
-  if (resolved.state === "allow" || isCatchAllAsk(resolved)) {
-    return floorToAsk(resolved, COMPUTED_ARITHMETIC_SENTINEL);
-  }
-  return resolved;
+function allowFloorOf(cmd: BashCommand): string | undefined {
+  const wrapper = wrapperAllowOf(cmd);
+  if (wrapper?.kind === "floored") return wrapper.sentinel;
+  if (cmd.parseUnresolved) return UNPARSED_SUBTREE_SENTINEL;
+  return cmd.arithmeticHost ? COMPUTED_ARITHMETIC_SENTINEL : undefined;
 }
 
 /**
@@ -373,55 +477,95 @@ function floorToAsk(
 }
 
 /**
- * Resolve a wrapper unit whose own text resolved to `allow`.
+ * Resolve a wrapper unit whose own text resolved to `allow`, or return `base`
+ * unchanged for any other unit: an ordinary command, a wrapper whose own rule
+ * denied or asked, and a session grant, which the user gave for this exact
+ * command.
  *
  * A wrapper hides or indirects the command that should be gated, so its `allow`
  * is clamped up to a synthetic `ask` naming the kind that caused it — unless
  * the enumerator established that the floor has no reason left to hold, in
  * which case the unit is resolved by the rules of the command it runs (ADR 0013
- * §11): its inner command is a proven pure reader (#803), every wrapper layer
- * only modifies how that command runs (#963), or the operator declared the
- * wrapper `floor: "inherit"` in `bashWrappers`. A wrapper that names no
+ * §11): its inner command is a proven pure reader (#803), or every wrapper
+ * layer only modifies how that command runs (#963). A wrapper that names no
  * command and runs nothing so (`"no-command"`, a bare `env`) has no inner
  * command to resolve, so its own rule, already in `base`, decides.
  *
- * A unit reaches here on a built-in `allow`, or — for a declared inheriting
- * wrapper only — on an `ask` the universal fallback raised. In the second case
- * the operator has said the wrapper's own rule should not decide, so only a
- * rule that names the wrapper is allowed to override (that one never reaches
- * this function): `"*": "ask"` no longer masks the inner command's verdict,
- * which is the gap `timeout 1200 uv run pytest` exposed.
- *
- * An explicit `deny` or `ask` on the wrapper is decided before this function is
- * consulted, and no inner rule is read for it.
+ * Only an `allow` is resolved here, which is what makes the exemption unable to
+ * weaken anything: an explicit `deny` or `ask` on the wrapper is returned as it
+ * stands, and no inner rule is read for relief. A deny on the command the
+ * wrapper runs is decided before this function, by `firstExecutedCommandDeny`.
  */
 function resolveWrapperUnit(
   cmd: BashCommand,
-  wrapperKind: WrapperKind,
   base: PermissionCheckResult,
   agentName: string | undefined,
   resolver: ScopedPermissionResolver,
 ): PermissionCheckResult {
-  if (cmd.floorExemption === "no-command") {
-    return { ...base, floorExemption: cmd.floorExemption };
+  const wrapper = wrapperAllowOf(cmd);
+  if (!wrapper || base.state !== "allow" || isSessionGrant(base)) {
+    return base;
   }
-  const inner = cmd.floorExemption && cmd.executedUnit;
-  if (!inner) {
-    // Only an `allow` is raised; a fallback `ask` is already at the floor.
-    return base.state === "allow"
-      ? floorToAsk(base, WRAPPER_SENTINEL[wrapperKind])
-      : base;
+  switch (wrapper.kind) {
+    case "floored":
+      return floorToAsk(base, wrapper.sentinel);
+    case "own-rule":
+      return { ...base, floorExemption: "no-command" };
+    case "inner-rule":
+      // The inner command's rule decides, but the unit is still what runs: the
+      // prompt, the decision value, and the session-approval suggestion all
+      // read `command`, and naming a fragment of the command line there would
+      // offer a grant that does not cover what the user is looking at.
+      return {
+        ...resolveOnBashSurface(
+          wrapper.inner,
+          wrapper.innerSpellings,
+          agentName,
+          resolver,
+        ),
+        command: base.command,
+        floorExemption: wrapper.exemption,
+      };
   }
-  // The inner command's rule decides, but the unit is still what runs: the
-  // prompt, the decision value, and the session-approval suggestion all read
-  // `command`, and naming a fragment of the command line there would offer a
-  // grant that does not cover what the user is looking at.
-  return {
-    ...resolveOnBashSurface(inner, [], agentName, resolver),
-    command: base.command,
-    decidedUnit: inner,
-    floorExemption: cmd.floorExemption,
-  };
+}
+
+/**
+ * What a wrapper unit's `allow` becomes, decided by the parse alone: clamped
+ * to the floor of its kind, kept on its own rule because it names no command
+ * (`env` alone), or handed to the rule of the command it runs, for the other
+ * exemptions (ADR 0013 §11).
+ */
+type WrapperAllow =
+  | { kind: "floored"; sentinel: string }
+  | { kind: "own-rule" }
+  | {
+      kind: "inner-rule";
+      exemption: FloorExemption;
+      inner: string;
+      innerSpellings: readonly string[];
+    };
+
+/**
+ * What `cmd`'s `allow` becomes when it is a wrapper unit, or `undefined` for a
+ * unit that is not one.
+ *
+ * An exemption with no inner command to resolve is floored: the enumerator
+ * never produces that pair, and the gate must not resolve an absent command
+ * text if it ever did.
+ */
+function wrapperAllowOf(cmd: BashCommand): WrapperAllow | undefined {
+  const { wrapperKind, floorExemption, executedUnit } = cmd;
+  if (!wrapperKind) return undefined;
+  if (floorExemption === "no-command") return { kind: "own-rule" };
+  if (floorExemption && executedUnit) {
+    return {
+      kind: "inner-rule",
+      exemption: floorExemption,
+      inner: executedUnit,
+      innerSpellings: cmd.executedUnitSpellings ?? [],
+    };
+  }
+  return { kind: "floored", sentinel: WRAPPER_SENTINEL[wrapperKind] };
 }
 
 /**
@@ -444,9 +588,9 @@ function isTriviallyEmptyCommand(command: string): boolean {
  *
  * Three callers share it: each command unit of the chain, the whole command
  * when the chain yields no units, and the inner command of a wrapper the floor
- * no longer covers. Only a unit has spellings: they come from the program
- * analysis that produced it, and the whole command or a wrapper's inner text
- * has no unit of its own to carry them.
+ * no longer covers. The spellings come from the program analysis: a unit
+ * carries its own, and a wrapper unit those of the command it runs
+ * (`executedUnitSpellings`); the whole command has no unit to carry any.
  */
 function resolveOnBashSurface(
   command: string,

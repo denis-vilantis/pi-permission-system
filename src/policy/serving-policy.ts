@@ -2,20 +2,29 @@ import { buildResolvedIntentFromMatchValues } from "#src/access-intent/input-nor
 import type { ServingPolicy } from "#src/authority/forwarded-request-server";
 import type { ForwardedAccessIntent } from "#src/authority/permission-forwarding";
 import type { AskingBashUnit, PermissionCheckResult } from "#src/types";
+import { firstExecutedCommandDeny } from "./executed-command-deny";
 import type { PermissionResolver } from "./permission-resolver";
 import { mostRestrictiveOf } from "./restrictiveness";
 
 /**
  * The serving node's recorded authority over a forwarded request: the
  * child-fixed facts (ADR 0008) resolved against this node's composed ruleset,
- * agent-scoped to the requester (`principal.agentName`, §3), with the floor the
- * child raised honored.
+ * agent-scoped to the requester (`principal.agentName`, §3), with the child's
+ * floor honored.
  *
  * A bash chain is judged unit by unit: the child names its winner in
  * `matchValues`, but this answer approves the whole tool call, so every unit the
  * child left asking (`askingUnits`) is resolved with its own floor and the most
- * restrictive answer decides (#1030). A request without units (an older child,
- * or an ask raised without a chain) is judged on its single value.
+ * restrictive answer decides (#1030). A unit's floor is the one its `allow`
+ * takes, named whatever rule the child asked on, so an `allow` here is floored
+ * exactly as this node's own gate floors the same command. Each unit is
+ * matched in the spellings the child fixed for it (the home-expanded form, path
+ * arguments made absolute against the child's cwd), never recomputed here,
+ * since only the child's parse knows them (#1019). A wrapper unit's executed
+ * commands, child-fixed for the same reason, are read for a deny only: a rule
+ * here that denies a command the unit runs denies the unit, as the child's own
+ * gate does (#1176). A request without units (an older child, or an ask raised
+ * without a chain) is judged on its single value.
  *
  * The `matchValues` are used as the child fixed them, never re-derived through
  * this session's `PathNormalizer`/cwd. The resolver's surface-family fold is
@@ -23,10 +32,7 @@ import { mostRestrictiveOf } from "./restrictiveness";
  * why this goes through `resolve` rather than the manager directly (#712, #806).
  */
 export class ResolverServingPolicy implements ServingPolicy {
-  constructor(
-    private readonly resolver: Pick<PermissionResolver, "resolve">,
-    private readonly isYoloEnabled: () => boolean,
-  ) {}
+  constructor(private readonly resolver: Pick<PermissionResolver, "resolve">) {}
 
   resolve(intent: ForwardedAccessIntent): PermissionCheckResult {
     const units = intent.askingUnits ?? [];
@@ -41,7 +47,14 @@ export class ResolverServingPolicy implements ServingPolicy {
    * Judge one unit the child left asking, with that unit's own floor.
    *
    * Resolved as the same `bash-command` intent the child's gate emitted for
-   * it, so a serving rule matches the unit exactly as a local one would.
+   * it, spellings included, so a serving rule matches the unit exactly as a
+   * local one would. A unit from an older child carries none and is matched as
+   * typed.
+   *
+   * In the local gate's order: the unit's own deny, then a deny on a command
+   * it runs, which overrides the unit's own `allow` or `ask`, a session grant
+   * (a config deny outranks the session layer), and the child's floor; then
+   * the floor.
    */
   private resolveUnit(
     unit: AskingBashUnit,
@@ -51,10 +64,18 @@ export class ResolverServingPolicy implements ServingPolicy {
       kind: "bash-command",
       surface: "bash",
       command: unit.command,
-      spellings: [],
+      spellings: unit.spellings ?? [],
       agentName,
     });
-    return honorChildFloor(check, unit.floor, this.isYoloEnabled());
+    if (check.state === "deny") return check;
+    const denied = firstExecutedCommandDeny(
+      unit.executedCommands ?? [],
+      agentName,
+      this.resolver,
+    );
+    return denied
+      ? { ...denied, command: unit.command }
+      : honorChildFloor(check, unit.floor);
   }
 
   /**
@@ -68,26 +89,29 @@ export class ResolverServingPolicy implements ServingPolicy {
         intent.principal.agentName,
       ),
     );
-    return honorChildFloor(check, intent.floor, this.isYoloEnabled());
+    return honorChildFloor(check, intent.floor);
   }
 }
 
 /**
- * Clamp this node's `allow` with the floor the child raised, as the child's
- * own gate clamped its own (#1029).
+ * Clamp this node's `allow` with the child's floor, as this node's own gate
+ * clamps its own (#1029).
  *
  * Only the child's parse knows a bash unit was a wrapper or failed to parse,
  * so without this a permissive serving rule answers exactly the ask the floor
- * exists to raise. The floor leaves three answers standing, each for the
- * reason it stands locally: a `deny` or `ask` decides before any floor is
- * consulted; a session grant names a command the user already approved, which
- * the local gate honors through its session fast path; and yolo approves every
- * synthetic ask, keeping the floor's sentinel as the reported pattern.
+ * exists to raise. The floor leaves two answers standing, each for the reason
+ * it stands locally: a `deny` or `ask` decides before any floor is consulted,
+ * and a session grant names a command the user already approved, which the
+ * local gate honors through its session fast path. The floored ask escalates
+ * to this node's chain, where auto-approve may answer it.
+ *
+ * The clamped check names the floor in `floor` as well as `matchedPattern`, as
+ * a local floor does, so what records this answer can tell the floor decided
+ * it.
  */
 function honorChildFloor(
   check: PermissionCheckResult,
   floor: string | undefined,
-  yoloEnabled: boolean,
 ): PermissionCheckResult {
   if (
     floor === undefined ||
@@ -96,7 +120,5 @@ function honorChildFloor(
   ) {
     return check;
   }
-  return yoloEnabled
-    ? { ...check, origin: "yolo", matchedPattern: floor }
-    : { ...check, state: "ask", matchedPattern: floor };
+  return { ...check, state: "ask", matchedPattern: floor, floor };
 }

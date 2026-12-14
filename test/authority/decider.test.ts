@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
-  asDecisionSource,
-  type DecisionSource,
+  asDecider,
+  type Decider,
   effectiveDecider,
-  MAX_DECISION_SOURCE_DEPTH,
-} from "#src/authority/decision-source";
+  MAX_DECIDER_DEPTH,
+} from "#src/authority/decider";
 
 /** Wrap `inner` in `depth` nested `forwarded` frames. */
-function nest(depth: number, inner: DecisionSource): DecisionSource {
+function nest(depth: number, inner: Decider): Decider {
   let source = inner;
   for (let i = 0; i < depth; i++) {
     source = {
@@ -19,9 +19,9 @@ function nest(depth: number, inner: DecisionSource): DecisionSource {
   return source;
 }
 
-describe("asDecisionSource", () => {
+describe("asDecider", () => {
   describe("round-trips every variant", () => {
-    const variants: readonly DecisionSource[] = [
+    const variants: readonly Decider[] = [
       { kind: "user", via: "dialog" },
       { kind: "user", via: "select" },
       {
@@ -40,17 +40,62 @@ describe("asDecisionSource", () => {
         kind: "rule",
         surface: "external_directory",
         pattern: "/tmp/*",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
       },
       { kind: "rule", surface: "bash", pattern: null, origin: null },
+      {
+        kind: "rule",
+        surface: "bash",
+        pattern: "git *",
+        origin: {
+          layer: "config",
+          scope: "project-agent",
+          file: "/project/.pi/agents/coder.md",
+        },
+      },
+      {
+        kind: "rule",
+        surface: "read",
+        pattern: null,
+        origin: { layer: "default" },
+      },
+      {
+        kind: "rule",
+        surface: "read",
+        pattern: null,
+        origin: {
+          layer: "default",
+          scope: "global-local",
+          file: "/config.local.json",
+        },
+      },
+      {
+        kind: "rule",
+        surface: "mcp",
+        pattern: "mcp_status",
+        origin: { layer: "baseline" },
+      },
+      {
+        kind: "rule",
+        surface: "bash",
+        pattern: "npm test*",
+        origin: { layer: "session", grantedBy: "prompt" },
+      },
+      {
+        kind: "rule",
+        surface: "bash",
+        pattern: "npm test*",
+        origin: { layer: "session", grantedBy: "serving" },
+      },
       {
         kind: "session_approval",
         surface: "external_directory",
         pattern: "/tmp/*",
       },
       { kind: "session_approval", surface: "bash", pattern: null },
-      { kind: "yolo", pattern: "<opaque-bash-wrapper>" },
-      { kind: "yolo", pattern: null },
+      { kind: "auto_approve", setter: "flag", scope: "own" },
+      { kind: "auto_approve", setter: "command", scope: "forwarded" },
+      { kind: "auto_approve", setter: "command", scope: "agent" },
       { kind: "infrastructure_read" },
       {
         kind: "unavailable",
@@ -74,11 +119,30 @@ describe("asDecisionSource", () => {
 
     for (const variant of variants) {
       it(`admits ${variant.kind} (${JSON.stringify(variant)})`, () => {
-        expect(asDecisionSource(JSON.parse(JSON.stringify(variant)))).toEqual(
-          variant,
-        );
+        expect(asDecider(JSON.parse(JSON.stringify(variant)))).toEqual(variant);
       });
     }
+  });
+
+  it("keeps only the fields a rule origin defines", () => {
+    expect(
+      asDecider({
+        kind: "rule",
+        surface: "bash",
+        pattern: "git *",
+        origin: {
+          layer: "session",
+          grantedBy: "prompt",
+          scope: "global",
+          ruleFloor: "fail-closed",
+        },
+      }),
+    ).toEqual({
+      kind: "rule",
+      surface: "bash",
+      pattern: "git *",
+      origin: { layer: "session", grantedBy: "prompt" },
+    });
   });
 
   describe("rejects malformed input", () => {
@@ -108,10 +172,108 @@ describe("asDecisionSource", () => {
         { kind: "rule", surface: "bash", pattern: 7, origin: null },
       ],
       [
+        "a string rule origin, from a serving node older than the structured origin",
+        { kind: "rule", surface: "bash", pattern: "git *", origin: "global" },
+      ],
+      [
+        "a rule decider with no origin key",
+        { kind: "rule", surface: "bash", pattern: null },
+      ],
+      [
+        "a default rule origin naming a file but no scope",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "default", file: "/global.json" },
+        },
+      ],
+      [
+        "a config rule origin naming an inherited property as its scope",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "config", scope: "toString", file: "/x.json" },
+        },
+      ],
+      [
+        "a session rule origin naming an inherited property as its grant",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "session", grantedBy: "__proto__" },
+        },
+      ],
+      [
+        "a session rule origin naming no grant",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "session" },
+        },
+      ],
+      [
+        "a session rule origin naming an unknown grant",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "session", grantedBy: "edit" },
+        },
+      ],
+      [
+        "a rule origin in an unknown layer",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "x" },
+        },
+      ],
+      [
+        "a config rule origin naming an unknown scope",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "config", scope: "team", file: "/team.json" },
+        },
+      ],
+      [
+        "a config rule origin with no file",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "config", scope: "global" },
+        },
+      ],
+      [
+        "a default rule origin naming a scope but no file",
+        {
+          kind: "rule",
+          surface: "bash",
+          pattern: null,
+          origin: { layer: "default", scope: "global" },
+        },
+      ],
+      [
         "a missing session_approval surface",
         { kind: "session_approval", pattern: null },
       ],
-      ["a missing yolo pattern", { kind: "yolo" }],
+      ["a retired yolo record", { kind: "yolo", pattern: null }],
+      [
+        "an unknown auto_approve setter",
+        { kind: "auto_approve", setter: "config", scope: "own" },
+      ],
+      [
+        "an unknown auto_approve scope",
+        { kind: "auto_approve", setter: "flag", scope: "everything" },
+      ],
+      ["a missing auto_approve setter", { kind: "auto_approve", scope: "own" }],
       ["a missing unavailable reason", { kind: "unavailable" }],
       ["a non-string gate_error reason", { kind: "gate_error", reason: null }],
       ["a missing unanswered timeoutMs", { kind: "unanswered" }],
@@ -141,14 +303,14 @@ describe("asDecisionSource", () => {
         { kind: "forwarded", responderSessionId: 7, decision: null },
       ],
     ])("rejects %s", (_label, value) => {
-      expect(asDecisionSource(value)).toBeUndefined();
+      expect(asDecider(value)).toBeUndefined();
     });
 
     it("rejects the whole value when a nested decision is malformed", () => {
       // All-or-nothing, like `asPromptPayload`: a half-parsed provenance record
       // would assert a decider that never decided.
       expect(
-        asDecisionSource({
+        asDecider({
           kind: "forwarded",
           responderSessionId: "session-1",
           decision: { kind: "user", via: "smoke-signal" },
@@ -157,33 +319,30 @@ describe("asDecisionSource", () => {
     });
 
     it("drops unknown properties rather than rejecting", () => {
-      expect(
-        asDecisionSource({ kind: "user", via: "dialog", clicks: 2 }),
-      ).toEqual({ kind: "user", via: "dialog" });
+      expect(asDecider({ kind: "user", via: "dialog", clicks: 2 })).toEqual({
+        kind: "user",
+        via: "dialog",
+      });
     });
   });
 
   describe("bounds nesting depth", () => {
     it("admits nesting up to the bound", () => {
-      const source = nest(MAX_DECISION_SOURCE_DEPTH, {
+      const source = nest(MAX_DECIDER_DEPTH, {
         kind: "user",
         via: "dialog",
       });
 
-      expect(asDecisionSource(JSON.parse(JSON.stringify(source)))).toEqual(
-        source,
-      );
+      expect(asDecider(JSON.parse(JSON.stringify(source)))).toEqual(source);
     });
 
     it("rejects nesting past the bound", () => {
-      const source = nest(MAX_DECISION_SOURCE_DEPTH + 1, {
+      const source = nest(MAX_DECIDER_DEPTH + 1, {
         kind: "user",
         via: "dialog",
       });
 
-      expect(
-        asDecisionSource(JSON.parse(JSON.stringify(source))),
-      ).toBeUndefined();
+      expect(asDecider(JSON.parse(JSON.stringify(source)))).toBeUndefined();
     });
   });
 });
@@ -202,7 +361,10 @@ describe("effectiveDecider", () => {
         },
       ],
       ["rule", { kind: "rule", surface: "bash", pattern: "*", origin: null }],
-      ["yolo", { kind: "yolo", pattern: null }],
+      [
+        "auto_approve",
+        { kind: "auto_approve", setter: "flag", scope: "forwarded" },
+      ],
       ["unavailable", { kind: "unavailable", reason: "nobody answered" }],
       ["gate_error", { kind: "gate_error", reason: "boom" }],
     ] as const)("returns a %s source unchanged", (_label, source) => {
@@ -212,18 +374,18 @@ describe("effectiveDecider", () => {
 
   describe("a source that decided elsewhere", () => {
     it("unwraps one hop to the decider inside the responding session", () => {
-      const inner: DecisionSource = {
+      const inner: Decider = {
         kind: "rule",
         surface: "external_directory",
         pattern: "/tmp/*",
-        origin: "global",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
       };
 
       expect(effectiveDecider(nest(1, inner))).toEqual(inner);
     });
 
     it("unwraps a relay hop to the innermost decider", () => {
-      const inner: DecisionSource = {
+      const inner: Decider = {
         kind: "authorizer",
         name: "model-judge",
         verdict: "allow",
@@ -236,7 +398,7 @@ describe("effectiveDecider", () => {
     it("returns the innermost hop when a relayed responder named no decider", () => {
       // Two hops bottoming out in the no-decider case: the relay must not stop
       // at the frame it can see through and report the outer session.
-      const inner: DecisionSource = {
+      const inner: Decider = {
         kind: "forwarded",
         responderSessionId: "grandparent-1",
         decision: null,
@@ -248,7 +410,7 @@ describe("effectiveDecider", () => {
     it("returns the hop itself when the responder named no decider", () => {
       // An older responder sends no `decidedBy`. The hop is still a fact, and
       // "decided somewhere else, by something unnamed" is all that is known.
-      const hop: DecisionSource = {
+      const hop: Decider = {
         kind: "forwarded",
         responderSessionId: "session-1",
         decision: null,
@@ -258,7 +420,7 @@ describe("effectiveDecider", () => {
     });
 
     it("stops at the nesting bound rather than descending without limit", () => {
-      const source = nest(MAX_DECISION_SOURCE_DEPTH + 2, {
+      const source = nest(MAX_DECIDER_DEPTH + 2, {
         kind: "user",
         via: "dialog",
       });

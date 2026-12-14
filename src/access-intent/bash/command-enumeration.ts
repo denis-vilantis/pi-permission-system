@@ -8,17 +8,17 @@ import {
 } from "./nested-execution";
 import type { WordReader } from "./node-text";
 import { parseUnresolvedWithin } from "./parse-health";
-import type { TSNode } from "./parser";
+import type { BashReparser, TSNode } from "./parser";
 import { REDIRECT_NODE_TYPES, redirectMayWriteFile } from "./redirect-analysis";
 import {
   type CommandWord,
   classifyWrapperWords,
+  type ExecutedUnit,
   executedUnitOf,
   floorExemptionOf,
   inlineShellPayloadIndex,
+  MAX_UNWRAP_DEPTH,
   type WrapperKind,
-  type WrapperVocabulary,
-  wrapperInheritsFloor,
 } from "./wrapper-analysis";
 
 export type { WrapperKind } from "./wrapper-analysis";
@@ -50,23 +50,39 @@ export interface BashCommand {
    * The command this wrapper unit actually runs (#713). Absent for an ordinary
    * command, and for a wrapper whose inner command cannot be established.
    *
-   * Display-only, and deliberately looks past an `sh -c` layer the gate must
-   * not look past — {@link floorExemption} is the gateable answer, established
-   * by its own walk rather than read off this string (#803).
+   * Read for display and to tighten, never to relieve: it deliberately looks
+   * past an `sh -c` layer, so {@link floorExemption} is the answer that may
+   * lift the floor, established by its own walk rather than read off this
+   * string (#803).
    */
   readonly executedUnit?: string;
+  /**
+   * Other spellings of {@link executedUnit} the shell runs identically, from
+   * the same two producers as {@link spellings}: its home-expanded form, and
+   * its argument spelling, built from the wrapper's own words with the
+   * command's name left as typed, as the bare command's is. Absent when
+   * there are none; an inline shell's payload can have only the first, since
+   * its words were never resolved. The gate resolves an exempt wrapper's inner command in
+   * them, so it is matched as the bare command would be.
+   */
+  readonly executedUnitSpellings?: readonly string[];
+  /**
+   * The command units of the command this wrapper unit runs, enumerated from a
+   * re-parse of {@link executedUnit}: one unit for a peeled indirection, the
+   * payload program's units for an inline shell. Read only to tighten: a deny
+   * among them denies the wrapper unit. A peeled command's units carry the
+   * argument spellings its words had in the unit, so a deny written against
+   * an absolute path reaches them; a payload's words were never resolved. Absent for an ordinary command, a
+   * wrapper with no established executed command, and a `time ( … )` unit,
+   * whose subshell's commands are units of their own.
+   */
+  readonly executedCommandUnits?: readonly BashCommand[];
   /**
    * Set when this wrapper unit's floor has no reason left to hold, naming the
    * reason (#803). Only ever present alongside `wrapperKind: "indirection"`
    * and an established {@link executedUnit}.
    */
   readonly floorExemption?: FloorExemption;
-  /**
-   * Set when config declared this wrapper `floor: "inherit"`, so the gate lets
-   * the subcommand's own rule decide even when the wrapper matched only the
-   * universal fallback. Absent for a wrapper whose floor is the built-in one.
-   */
-  readonly wrapperFloor?: "inherit";
   /**
    * Set when this unit was emitted from, or beneath, a statement holding a
    * region tree-sitter could not resolve. Its decision is floored to at least
@@ -113,8 +129,6 @@ export interface BashCommand {
    * its operand as shell, so the unit is an execution host: its `allow` is
    * floored to `ask` (`<computed-arithmetic>`), and a catch-all `ask` on it is
    * rewritten to name the same reason instead of showing a bare `*`.
-   *
-   * The gate never relieves such a unit (`BashCommand.runsNothing`).
    */
   readonly arithmeticHost?: true;
   /**
@@ -126,7 +140,9 @@ export interface BashCommand {
    * `${HOME}` in a program that leaves `HOME` alone
    * ({@link WordReader.spellHomeAtStart}), and the argument spelling, in which
    * every argument word the {@link ArgumentSpeller} resolved to an absolute
-   * path is replaced by that path (#910).
+   * path is replaced by that path (#910). A unit enumerated from a wrapper's
+   * executed command takes each word's spelling from the wrapper's own word
+   * at the same place.
    */
   readonly spellings?: readonly string[];
 }
@@ -188,30 +204,34 @@ interface UnitScope {
    * What an argument word's absolute spelling is, from the party that resolved
    * the program's paths. Relayed unchanged, including into nested executions:
    * it answers by node, so each unit asks about its own words. Absent for a
-   * salvaged region, whose nodes are not the primary tree's.
+   * salvaged region, whose nodes are not the primary tree's; an executed
+   * command's re-parse gets one of its own, built from the words it peeled.
    */
   readonly speller?: ArgumentSpeller;
   /**
-   * The config-declared wrapper vocabulary, relayed unchanged so every unit of
-   * the program is classified and exempted by the same declarations.
+   * The parser a wrapper unit's executed command is re-parsed with. Relayed
+   * unchanged.
    */
-  readonly wrappers?: WrapperVocabulary;
+  readonly reparser: BashReparser;
+  /** How many executed-command re-parses enclose this walk; 0 at the top. */
+  readonly executedDepth: number;
 }
 
 /** A top-level command in the current shell, writing no file, fully parsed. */
 function topLevelScope(
   words: WordReader,
+  reparser: BashReparser,
   speller: ArgumentSpeller | undefined,
-  wrappers?: WrapperVocabulary,
 ): UnitScope {
   const scope: UnitScope = {
     writesViaRedirect: false,
     parseUnresolved: false,
     salvaged: false,
     words,
+    reparser,
+    executedDepth: 0,
   };
-  const relayed = wrappers === undefined ? scope : { ...scope, wrappers };
-  return speller === undefined ? relayed : { ...relayed, speller };
+  return speller === undefined ? scope : { ...scope, speller };
 }
 
 /**
@@ -223,17 +243,62 @@ function topLevelScope(
  * {@link collectHostedCommands} resets it: a redirect established outside the
  * region is the enclosing statement's, not the region's.
  */
-function salvagedScope(
-  words: WordReader,
-  wrappers?: WrapperVocabulary,
-): UnitScope {
-  const scope: UnitScope = {
+function salvagedScope(words: WordReader, reparser: BashReparser): UnitScope {
+  return {
     writesViaRedirect: false,
     parseUnresolved: true,
     salvaged: true,
     words,
+    reparser,
+    executedDepth: 0,
   };
-  return wrappers === undefined ? scope : { ...scope, wrappers };
+}
+
+/**
+ * The scope an executed command's re-parse is walked under, one level deeper
+ * than the unit that runs it.
+ *
+ * It starts fresh, as a salvaged region's does: the re-parse is a program of
+ * its own, so no enclosing context, redirect, or parse failure is its. The
+ * enclosing `ArgumentSpeller` answers for the primary tree's nodes, so it is
+ * not relayed; the re-parse is spelled instead by the executed unit's own
+ * words, each answering for its span of the executed text, which is the
+ * re-parse's source. A payload's words were never parsed, so an inline
+ * shell's re-parse has no speller. Nothing here can relieve: the units are
+ * read only for a deny.
+ */
+function executedScope(scope: UnitScope, executed: ExecutedUnit): UnitScope {
+  const fresh: UnitScope = {
+    writesViaRedirect: false,
+    parseUnresolved: false,
+    salvaged: false,
+    words: scope.words,
+    reparser: scope.reparser,
+    executedDepth: scope.executedDepth + 1,
+  };
+  const speller = spellerOfWords(executed.words);
+  return speller === undefined ? fresh : { ...fresh, speller };
+}
+
+/**
+ * An `ArgumentSpeller` answering, for a node spanning exactly one of `words`
+ * in the text the words index, that word's absolute spelling; `undefined` when
+ * no word is spelled.
+ */
+function spellerOfWords(
+  words: readonly CommandWord[],
+): ArgumentSpeller | undefined {
+  const spellings = new Map<string, string>();
+  for (const { offset, text, absoluteSpelling } of words) {
+    if (absoluteSpelling !== undefined) {
+      spellings.set(`${offset}:${offset + text.length}`, absoluteSpelling);
+    }
+  }
+  if (spellings.size === 0) return undefined;
+  return {
+    absoluteSpellingOf: (node) =>
+      spellings.get(`${node.startIndex}:${node.endIndex}`),
+  };
 }
 
 // ── Node-type vocabulary ─────────────────────────────────────────────────────
@@ -373,11 +438,11 @@ const RUNS_NOTHING_STATEMENT_TYPES = new Set([
 export function collectCommands(
   node: TSNode,
   words: WordReader,
+  reparser: BashReparser,
   speller?: ArgumentSpeller,
-  wrappers?: WrapperVocabulary,
 ): BashCommand[] {
   const out: BashCommand[] = [];
-  collectCommandsInto(node, topLevelScope(words, speller, wrappers), out);
+  collectCommandsInto(node, topLevelScope(words, reparser, speller), out);
   return out;
 }
 
@@ -394,10 +459,10 @@ export function collectCommands(
 export function collectSalvagedCommands(
   node: TSNode,
   words: WordReader,
-  wrappers?: WrapperVocabulary,
+  reparser: BashReparser,
 ): BashCommand[] {
   const out: BashCommand[] = [];
-  collectCommandsInto(node, salvagedScope(words, wrappers), out);
+  collectCommandsInto(node, salvagedScope(words, reparser), out);
   return out;
 }
 
@@ -556,7 +621,12 @@ function collectTimedSubshell(
   scope: UnitScope,
   out: BashCommand[],
 ): void {
-  out.push(makeCommandUnit(node, scope, "execution-modifier"));
+  out.push(
+    makeCommandUnit(node, scope, {
+      floorExemption: "execution-modifier",
+      executedCommandEnumerated: true,
+    }),
+  );
   for (let i = 0; i < node.childCount; i++) {
     const child = node.child(i);
     if (child && child.startIndex !== subshell.startIndex) {
@@ -600,8 +670,9 @@ function unresolvedScope(node: TSNode, scope: UnitScope): UnitScope {
 interface UnitFacts {
   readonly wrapperKind?: WrapperKind;
   readonly executedUnit?: string;
+  readonly executedUnitSpellings?: readonly string[];
   readonly floorExemption?: FloorExemption;
-  readonly wrapperFloor?: "inherit";
+  readonly executedCommandUnits?: readonly BashCommand[];
   readonly spellings?: readonly string[];
   readonly runsNothing?: true;
   readonly arithmeticHost?: true;
@@ -615,8 +686,9 @@ function makeUnit(
   const {
     wrapperKind,
     executedUnit,
+    executedUnitSpellings,
     floorExemption,
-    wrapperFloor,
+    executedCommandUnits,
     spellings,
     runsNothing,
     arithmeticHost,
@@ -627,13 +699,19 @@ function makeUnit(
   const flagged = wrapperKind ? { ...scoped, wrapperKind } : scoped;
   const named =
     executedUnit === undefined ? flagged : { ...flagged, executedUnit };
+  const spelled =
+    executedUnitSpellings === undefined
+      ? named
+      : { ...named, executedUnitSpellings };
   const exempted =
-    floorExemption === undefined ? named : { ...named, floorExemption };
-  const inheriting =
-    wrapperFloor === undefined ? exempted : { ...exempted, wrapperFloor };
+    floorExemption === undefined ? spelled : { ...spelled, floorExemption };
+  const running =
+    executedCommandUnits === undefined
+      ? exempted
+      : { ...exempted, executedCommandUnits };
   const marked: BashCommand = scope.parseUnresolved
-    ? { ...inheriting, parseUnresolved: true }
-    : inheriting;
+    ? { ...running, parseUnresolved: true }
+    : running;
   const salvaged: BashCommand = scope.salvaged
     ? { ...marked, salvaged: true }
     : marked;
@@ -648,36 +726,108 @@ function makeUnit(
 /**
  * Build the unit for a `command` node, reading its words once to answer all
  * three wrapper questions: whether the unit is floored, what it actually runs,
- * and whether the floor still has a reason to hold.
+ * and whether the floor still has a reason to hold — and enumerating what it
+ * runs into units of its own.
  *
  * The floor question also reads the command's own redirects: one written
  * before or between the words (`>/tmp/o xargs grep foo`) writes a file as
  * surely as one on the enclosing statement.
+ *
+ * A caller that already enumerates what the unit runs (`time ( … )`, whose
+ * subshell is descended) says so, and the unit carries no executed-command
+ * units: re-parsing them would make the wrapper tie with, and outrank, the
+ * very units it runs.
  */
 function makeCommandUnit(
   node: TSNode,
   scope: UnitScope,
-  floorExemption?: FloorExemption,
+  known: {
+    readonly floorExemption?: FloorExemption;
+    readonly executedCommandEnumerated?: true;
+  } = {},
 ): BashCommand {
-  const { text, words, argumentSpelling } = readCommandUnit(node, scope);
-  const wrapperKind = classifyWrapperWords(words, scope.wrappers);
+  const { text, words } = readCommandUnit(node, scope);
+  const peeled = executedUnitOf(text, words);
+  const executed = peeled === null ? null : asBareCommand(peeled);
+  const executedUnit = executed?.text;
   return makeUnit(text, scope, {
-    spellings: distinctSpellings(text, [
-      scope.words.spellHomeAtStart(text),
-      argumentSpelling,
-    ]),
-    wrapperKind,
-    executedUnit: executedUnitOf(text, words, scope.wrappers) ?? undefined,
+    spellings: spellingsOf(text, words, scope.words),
+    wrapperKind: classifyWrapperWords(words),
+    executedUnit,
+    executedUnitSpellings:
+      executed === null
+        ? undefined
+        : spellingsOf(executed.text, executed.words, scope.words),
     floorExemption:
-      floorExemption ??
-      floorExemptionOf(words, redirectedScope(node, scope), scope.wrappers),
-    wrapperFloor:
-      wrapperKind === "indirection" &&
-      wrapperInheritsFloor(words, scope.wrappers)
-        ? "inherit"
-        : undefined,
+      known.floorExemption ??
+      floorExemptionOf(words, redirectedScope(node, scope)),
+    executedCommandUnits:
+      executed === null || known.executedCommandEnumerated
+        ? undefined
+        : executedCommandUnitsOf(executed, scope),
     arithmeticHost: hostsComputedArithmetic(node) ? true : undefined,
   });
+}
+
+/**
+ * The command a wrapper runs, with its words spelled as the bare command's
+ * would be: its first word is the command's name, which the shell looks up on
+ * `PATH` or runs as typed, so the absolute spelling it took as the wrapper's
+ * argument is dropped. The bare command's own name is never spelled either:
+ * the word adapter reads a `command_name` node as computed.
+ *
+ * A command run in another directory (`find -execdir`, `fd -C`) keeps no
+ * spelling at all: each was resolved against the unit's working directory,
+ * which is not the one the command runs in. Nor does a command line a
+ * wrapper hands to a shell or a template (`parallel`, `watch`), whose words
+ * are not run as the peel reads them.
+ */
+function asBareCommand(executed: ExecutedUnit): ExecutedUnit {
+  const keepsNoSpelling =
+    executed.runsInAnotherDirectory || executed.runsOpaqueCommandLine;
+  const words = executed.words.map((word, index) =>
+    index === 0 || keepsNoSpelling ? unspelled(word) : word,
+  );
+  return { ...executed, words };
+}
+
+/** `word` without the absolute spelling it was resolved to, if any. */
+function unspelled(word: CommandWord): CommandWord {
+  if (word.absoluteSpelling === undefined) return word;
+  const { absoluteSpelling: _resolved, ...rest } = word;
+  return rest;
+}
+
+/**
+ * The command units of the command a wrapper unit runs, enumerated from a
+ * re-parse of its text, or `undefined` when it has none.
+ *
+ * The text is the peeled slice of an indirection or the unquoted payload of an
+ * inline shell, so the re-parse reads what the wrapper runs, including a
+ * payload program the primary parse holds as one opaque word. Bounded at
+ * {@link MAX_UNWRAP_DEPTH} nested re-parses; each reads a strict substring of
+ * the one before, so the bound caps cost rather than ensuring termination.
+ *
+ * The executed unit's own words spell the re-parse: each re-parsed word that
+ * sits on a peeled word's span takes that word's absolute spelling, so the
+ * command a wrapper runs is spelled as the bare command would be.
+ *
+ * The tree is deleted before returning: the units it yields are plain strings.
+ */
+function executedCommandUnitsOf(
+  executed: ExecutedUnit,
+  scope: UnitScope,
+): BashCommand[] | undefined {
+  if (scope.executedDepth >= MAX_UNWRAP_DEPTH) return undefined;
+  const tree = scope.reparser.parse(executed.text);
+  if (!tree) return undefined;
+  try {
+    const out: BashCommand[] = [];
+    collectCommandsInto(tree.rootNode, executedScope(scope, executed), out);
+    return out.length === 0 ? undefined : out;
+  } finally {
+    tree.delete();
+  }
 }
 
 /**
@@ -725,43 +875,76 @@ function redirectedScope(node: TSNode, scope: UnitScope): UnitScope {
  * redirect sat between two words, one space joins them instead.
  * A pure assignment (`FOO=bar`, no `command_name`) runs no command, has no
  * words, and keeps its whole text.
+ *
+ * Each non-computed word the `ArgumentSpeller` answers for carries that
+ * absolute spelling, so the unit's argument spelling — and any later spelling
+ * of a slice of its words — is derived from the words alone.
  */
 function readCommandUnit(
   node: TSNode,
   scope: UnitScope,
-): {
-  text: string;
-  words: CommandWord[];
-  argumentSpelling?: string;
-} {
+): { text: string; words: CommandWord[] } {
   const nodes = commandWordNodes(node);
   if (nodes.length === 0) return { text: node.text, words: [] };
 
   const redirects = hostedRedirects(node);
   const words: CommandWord[] = [];
   let text = "";
-  let spelled = "";
-  let respelled = false;
   let previous: TSNode | undefined;
   for (const word of nodes) {
-    if (previous) {
-      const gap = gapBetween(node, previous, word, redirects);
-      text += gap;
-      spelled += gap;
-    }
+    if (previous) text += gapBetween(node, previous, word, redirects);
     const argWord = scope.words.argWord(word);
-    words.push({ ...argWord, text: word.text, offset: text.length });
-    text += word.text;
-    const spelling = argWord.computed
+    const absoluteSpelling = argWord.computed
       ? undefined
       : scope.speller?.absoluteSpellingOf(word);
-    respelled ||= spelling !== undefined;
-    spelled += spelling ?? word.text;
+    const commandWord = { ...argWord, text: word.text, offset: text.length };
+    words.push(
+      absoluteSpelling === undefined
+        ? commandWord
+        : { ...commandWord, absoluteSpelling },
+    );
+    text += word.text;
     previous = word;
   }
-  return respelled
-    ? { text, words, argumentSpelling: spelled }
-    : { text, words };
+  return { text, words };
+}
+
+/**
+ * The other spellings of `text` the shell runs identically: its home-expanded
+ * form, asked of the program's `WordReader`, and its argument spelling, each
+ * once, or `undefined` when neither differs from `text`.
+ */
+function spellingsOf(
+  text: string,
+  words: readonly CommandWord[],
+  reader: WordReader,
+): readonly string[] | undefined {
+  return distinctSpellings(text, [
+    reader.spellHomeAtStart(text),
+    argumentSpellingOf(text, words),
+  ]);
+}
+
+/**
+ * `text` with each spelled word's span replaced by its absolute spelling, or
+ * `undefined` when no word is spelled. Every word's `offset` indexes `text`.
+ */
+function argumentSpellingOf(
+  text: string,
+  words: readonly CommandWord[],
+): string | undefined {
+  const spelledWords = words.filter(
+    (word): word is CommandWord & { absoluteSpelling: string } =>
+      word.absoluteSpelling !== undefined,
+  );
+  if (spelledWords.length === 0) return undefined;
+  let spelled = "";
+  let from = 0;
+  for (const { offset, text: wordText, absoluteSpelling } of spelledWords) {
+    spelled += text.slice(from, offset) + absoluteSpelling;
+    from = offset + wordText.length;
+  }
+  return spelled + text.slice(from);
 }
 
 /**
@@ -880,14 +1063,7 @@ function collectHostedCommands(
     // units carry the mark regardless, so the verdict is unchanged (#840).
     descendCommandChildren(
       contextNode,
-      {
-        context,
-        writesViaRedirect: false,
-        parseUnresolved: false,
-        salvaged: scope.salvaged,
-        words: scope.words,
-        speller: scope.speller,
-      },
+      { ...scope, context, writesViaRedirect: false, parseUnresolved: false },
       out,
     );
   });

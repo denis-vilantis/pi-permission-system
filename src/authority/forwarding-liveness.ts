@@ -16,7 +16,7 @@
  * refreshed while it polls and withdrawn when it stops.
  */
 
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DebugReviewLogger } from "#src/logging/session-logger";
 import {
@@ -27,33 +27,31 @@ import {
   writeJsonFileAtomic,
 } from "./forwarding-io";
 import type { PermissionForwardingTarget } from "./permission-forwarding";
-import {
-  encodeSessionIdForPath,
-  PERMISSION_FORWARDING_POLL_INTERVAL_MS,
-} from "./permission-forwarding";
+import { encodeSessionIdForPath } from "./permission-forwarding";
 import type { ServingAnnouncer, ServingLookup } from "./serving-registry";
 
 /**
- * How often a serving session rewrites its heartbeat — four poll ticks.
+ * How often a serving session rewrites its heartbeat — every 30 seconds.
  *
- * Longer than the poll interval so `ForwardingManager` can announce on every
- * tick without four filesystem writes a second, and short enough that a record
- * deleted underneath its owner reappears well inside the grace window a
- * forwarding child waits out before abandoning.
+ * Every interactive session publishes one whether or not any child is waiting,
+ * so this interval is the idle cost of the channel, paid as a file write (and
+ * a filesystem event for every watcher of the directory). It is decoupled from
+ * the grace window: a record deleted underneath its owner reappears at the next
+ * poll tick through the throttle's existence check, not at the next refresh.
  */
-export const SERVING_HEARTBEAT_REFRESH_MS =
-  4 * PERMISSION_FORWARDING_POLL_INTERVAL_MS;
+export const SERVING_HEARTBEAT_REFRESH_MS = 30_000;
 
 /**
  * How long a heartbeat may go unrefreshed before its writer is presumed gone —
- * five refreshes.
+ * three refreshes, a minute and a half.
  *
- * Generous because a delayed Node timer is not a dead session, and because the
- * case this threshold exists for (a process that is alive but no longer
- * polling) is the rare one: an exited session withdraws its record and a killed
- * one is caught by the recorded pid, neither of which waits for staleness.
+ * Two missed refreshes are tolerated because a delayed Node timer is not a dead
+ * session. The case this threshold exists for is the rare one: a process that
+ * is alive but no longer polling (suspended, or killed with its pid since
+ * reused). An exited session withdraws its record and a killed one is caught
+ * by the recorded pid, neither of which waits for staleness.
  */
-export const SERVING_HEARTBEAT_STALE_MS = 5 * SERVING_HEARTBEAT_REFRESH_MS;
+export const SERVING_HEARTBEAT_STALE_MS = 3 * SERVING_HEARTBEAT_REFRESH_MS;
 
 /** What a serving session publishes while it drains its forwarded-permission inbox. */
 export interface ServingHeartbeat {
@@ -309,9 +307,9 @@ export class ServingHeartbeatStore
    *
    * Without this the directory grows one record per session that was killed
    * rather than shut down, forever. Bounded to a single directory read at the
-   * first announcement, and safe under pid reuse: a wrongly swept owner
-   * republishes within the refresh window, which is shorter than the grace a
-   * forwarding child waits out.
+   * first announcement, and safe under pid reuse: a wrongly swept owner finds
+   * its record missing and republishes at its next poll tick, well inside the
+   * grace a forwarding child waits out.
    *
    * Only a dead pid is proof. A record that is merely stale belongs to a
    * process that still exists, and the reader already reports it as stale
@@ -381,17 +379,19 @@ export class ServingHeartbeatStore
   }
 
   /**
-   * Whether the record on disk is recent enough to leave alone.
+   * Whether the record on disk is recent enough, and still there, to leave alone.
    *
-   * Time alone, with no existence probe: an existence check would cost a
-   * syscall on every poll tick to save at most one refresh window, and a record
-   * removed underneath its owner reappears inside the grace window anyway.
+   * The existence probe is a stat, not a write, so it costs no filesystem event;
+   * it is what lets a record removed underneath its owner reappear at the next
+   * poll tick rather than at the next refresh, which can be longer than the
+   * grace a forwarding child waits out.
    */
   private isThrottled(sessionId: string, at: number): boolean {
     return (
       this.published !== null &&
       this.published.sessionId === sessionId &&
-      at - this.published.at < SERVING_HEARTBEAT_REFRESH_MS
+      at - this.published.at < SERVING_HEARTBEAT_REFRESH_MS &&
+      existsSync(servingHeartbeatPath(this.forwardingDir, sessionId))
     );
   }
 }

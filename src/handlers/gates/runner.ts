@@ -1,6 +1,5 @@
 import type { AskEscalator } from "#src/authority/authorizer-selection";
-import { resolutionFor } from "#src/authority/decision-resolution";
-import type { DecisionSource } from "#src/authority/decision-source";
+import type { Decider } from "#src/authority/decider";
 import type { PermissionPromptDecision } from "#src/authority/permission-dialog";
 import type { DecisionReporter } from "#src/logging/decision-reporter";
 import { createPermissionRequestId } from "#src/permission-request-id";
@@ -11,6 +10,7 @@ import {
   renderRefusal,
 } from "#src/presentation/agent-renderer";
 import { renderReviewLogFacts } from "#src/presentation/review-log-renderer";
+import { SessionApproval } from "#src/session/session-approval";
 import type { SessionApprovalRecorder } from "#src/session/session-approval-recorder";
 import type {
   DecisionEventFacts,
@@ -18,7 +18,7 @@ import type {
   GateResult,
 } from "./descriptor";
 import { isGateBypass, preResolvedCheckOf } from "./descriptor";
-import { buildDecisionEvent, resolveYoloGrant } from "./helpers";
+import { buildDecisionEvent } from "./helpers";
 import type { GateOutcome } from "./types";
 
 // ── GateRunner class ───────────────────────────────────────────────────────
@@ -38,11 +38,6 @@ export class GateRunner {
     private readonly recorder: SessionApprovalRecorder,
     private readonly prompter: AskEscalator,
     private readonly reporter: DecisionReporter,
-    /**
-     * Live yolo reader, read per gate so a mid-session config change takes
-     * effect — the same closure `PermissionManager` receives.
-     */
-    private readonly isYoloEnabled: () => boolean,
   ) {}
 
   /**
@@ -103,12 +98,14 @@ export class GateRunner {
     // resolution — built once so a field added here reaches all of them. The
     // payload's request facts are stamped here rather than by each gate, for
     // the same reason `requestId` is: a gate cannot forget what it never
-    // supplies (ADR 0011 §6).
+    // supplies (ADR 0011 §6). So is the asking rule's origin, which an ask's
+    // escalation hands the prompter for the entries it writes.
     const logContext = {
       ...descriptor.logContext,
       ...renderReviewLogFacts(descriptor.payload),
       agentName,
       requestId,
+      origin: check.origin,
     };
 
     // Each resolution below states its own decider. The provenance is built
@@ -120,56 +117,23 @@ export class GateRunner {
     // records nothing else, so a session-sourced ask or deny means something
     // clamped a grant, and it takes the gate below instead of riding the grant.
     if (check.source === "session" && check.state === "allow") {
+      const decidedBy: Decider = {
+        kind: "session_approval",
+        surface: descriptor.surface,
+        pattern: check.matchedPattern ?? null,
+      };
       this.reporter.writeReviewLog("permission_request.session_approved", {
         ...logContext,
         resolution: "session_approved",
         sessionApprovalPattern: check.matchedPattern,
-        decidedBy: {
-          kind: "session_approval",
-          surface: descriptor.surface,
-          pattern: check.matchedPattern ?? null,
-        },
+        decidedBy,
       });
       this.emitDecision(
         requestId,
-        buildDecisionEvent(
-          descriptor.decision,
-          check,
-          agentName,
-          "allow",
-          "session_approved",
-        ),
-      );
-      return { action: "allow" };
-    }
-
-    // 2b. Yolo fast-path — the composition-stage ask→allow rewrite (origin
-    // "yolo" on the matched rule, #526) or, under yolo, an ask synthesized
-    // after resolution (#712). Auto-approve without prompting, preserving the
-    // single auto_approved review entry + decision event so log parity holds.
-    const yoloGrant = resolveYoloGrant(check, this.isYoloEnabled());
-    if (yoloGrant) {
-      // The pattern that raised the ask, sentinel included: "yolo allowed it"
-      // alone does not say why it was asked in the first place. One record for
-      // both the review entry and the broadcast, so they cannot disagree.
-      const decidedByYolo: DecisionSource = {
-        kind: "yolo",
-        pattern: check.matchedPattern ?? null,
-      };
-      this.reporter.writeReviewLog("permission_request.auto_approved", {
-        ...logContext,
-        resolution: "auto_approved",
-        decidedBy: decidedByYolo,
-      });
-      this.emitDecision(
-        requestId,
-        buildDecisionEvent(
-          descriptor.decision,
-          yoloGrant,
-          agentName,
-          "allow",
-          resolutionFor(decidedByYolo, { approved: true, forSession: false }),
-        ),
+        buildDecisionEvent(descriptor.decision, check, agentName, decidedBy, {
+          approved: true,
+          forSession: false,
+        }),
       );
       return { action: "allow" };
     }
@@ -193,7 +157,7 @@ export class GateRunner {
 
     // The rule that resolved this gate, and the decider for every arm that
     // never escalates: `allow` and `deny` are recorded authority answering.
-    const decidedByRule: DecisionSource = {
+    const decidedByRule: Decider = {
       kind: "rule",
       surface: descriptor.surface,
       pattern: check.matchedPattern ?? null,
@@ -207,6 +171,10 @@ export class GateRunner {
           requestId,
           payload,
           ...descriptor.promptDetails,
+          origin: check.origin,
+          ...(check.ruleFloor === undefined
+            ? {}
+            : { ruleFloor: check.ruleFloor }),
           ...(descriptor.sessionApproval
             ? { sessionApproval: descriptor.sessionApproval.toForwardedData() }
             : {}),
@@ -231,19 +199,28 @@ export class GateRunner {
         descriptor.decision,
         check,
         agentName,
-        gateResult.action === "allow" ? "allow" : "deny",
-        resolutionFor(gateResult.decidedBy, {
+        gateResult.decidedBy,
+        {
           approved: gateResult.action === "allow",
           forSession: sessionGrant !== undefined,
-        }),
+        },
       ),
     );
 
     // 6. Record session approval — tell the store; it owns the per-pattern loop
-    // A present grant already implies gateResult.action === "allow".
-    if (sessionGrant && descriptor.sessionApproval) {
+    // A present grant already implies gateResult.action === "allow". An answer
+    // to an ask a link narrowed names its own grants: the human was shown
+    // those, not the descriptor's suggestion for the whole ask.
+    const approval =
+      sessionGrant?.grants === undefined
+        ? descriptor.sessionApproval
+        : SessionApproval.forGrants(sessionGrant.grants);
+    if (sessionGrant && approval?.isRecordable) {
+      // Only a human's answer grants for the session: at this node's own
+      // dialog, or at another session's, for an ask this node forwarded.
       this.recorder.recordSessionApproval(
-        descriptor.sessionApproval.atWidth(sessionGrant.width),
+        approval.atWidth(sessionGrant.width),
+        gateResult.decidedBy.kind === "forwarded" ? "forwarded" : "prompt",
       );
     }
 

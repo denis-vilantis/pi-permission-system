@@ -23,13 +23,15 @@ import {
  * The decision-relevant value for every shape but one: a bash ask that escaped
  * the working directory flags the paths it referenced, not the command that
  * referenced them — the command is the context, and the paths are what the
- * operator is ruling on.
+ * operator is ruling on. A bash chain also flags every other unit still
+ * asking, since the answer covers each of them.
  */
 export function flaggedElements(payload: PromptPayload): readonly string[] {
   if (payload.kind === "bash_external_directory") {
     return allEvidence(payload, "external path").map((entry) => entry.text);
   }
-  return payload.request.value === "" ? [] : [payload.request.value];
+  const { value, otherAskingUnits = [] } = payload.request;
+  return [...(value === "" ? [] : [value]), ...otherAskingUnits];
 }
 
 /**
@@ -115,8 +117,12 @@ function provenanceClause({ effect, effectSource }: DecidingPath): string {
       return `${effectWords(effect)} (pure-reader command)`;
     case "declared-global":
       return `${effectWords(effect)} (declared in global commandEffects)`;
+    case "declared-global-local":
+      return `${effectWords(effect)} (declared in global-local commandEffects)`;
     case "declared-project":
       return `${effectWords(effect)} (declared in project commandEffects)`;
+    case "declared-project-local":
+      return `${effectWords(effect)} (declared in project-local commandEffects)`;
     case "retracted":
       return "unproven (an option withdrew the claim), consults both directions";
     case "unproven":

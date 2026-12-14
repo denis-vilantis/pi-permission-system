@@ -93,18 +93,6 @@ describe("classifyWrapperWords", () => {
     it("does not flag a bare search", () => {
       expect(classifyWrapperWords(words("find . -name x"))).toBeUndefined();
     });
-
-    it.each([
-      "env FOO=bar rm -rf /tmp/x",
-      "env -S 'rm x'",
-      "env --split-string=rm",
-      "env -iS'rm x'",
-      "sudo -s",
-      "sudo",
-      "parallel",
-    ])("still flags %s", (unit) => {
-      expect(classifyWrapperWords(words(unit))).toBe("indirection");
-    });
   });
 
   describe("ordinary commands", () => {
@@ -237,7 +225,7 @@ describe("inlineShellPayloadIndex", () => {
 describe("executedUnitOf", () => {
   /** Extract from a unit spelled as plain whitespace-separated words. */
   function executedUnit(unitText: string): string | null {
-    return executedUnitOf(unitText, words(unitText));
+    return executedUnitOf(unitText, words(unitText))?.text ?? null;
   }
 
   describe("opaque payloads", () => {
@@ -429,6 +417,103 @@ describe("executedUnitOf", () => {
       expect(executedUnitOf("", [])).toBeNull();
     });
   });
+
+  describe("the words of the command it runs", () => {
+    it("rebases a peeled command's words onto its text", () => {
+      const unit = "sudo -u root rm a/b";
+      expect(executedUnitOf(unit, words(unit))).toEqual({
+        text: "rm a/b",
+        words: [
+          { ...argWordOf("rm"), text: "rm", offset: 0 },
+          { ...argWordOf("a/b"), text: "a/b", offset: 3 },
+        ],
+        runsInAnotherDirectory: false,
+        runsOpaqueCommandLine: false,
+      });
+    });
+
+    it("gives an inline shell's payload none", () => {
+      const unit = "bash -c 'rm a/b'";
+      expect(executedUnitOf(unit, words(unit))).toEqual({
+        text: "rm a/b",
+        words: [],
+        runsInAnotherDirectory: false,
+        runsOpaqueCommandLine: false,
+      });
+    });
+  });
+
+  describe("the directory the command it runs runs in", () => {
+    it.each([
+      "find . -execdir rm a/b \\;",
+      "find . -okdir rm a/b \\;",
+      "sudo find . -execdir rm a/b \\;",
+      "find . -execdir sh -c 'rm a/b' \\;",
+      "fd -C sub -x rm a/b",
+      "fd --base-directory sub -x rm a/b",
+      "fd --base-directory=sub -x rm a/b",
+      "fd -Csub -x rm a/b",
+      "fd -HC sub -x rm a/b",
+      "fd -x rm a/b \\; -C sub",
+      "fd -X rm a/b \\; --base-directory=sub",
+      "sudo fd -x rm a/b \\; -C sub",
+      "time fd -x cat a/b \\; -C sub",
+      "timeout 5 fd -x rm a/b \\; --base-directory=sub",
+    ])("is another for %s", (unit) => {
+      expect(executedUnitOf(unit, words(unit))?.runsInAnotherDirectory).toBe(
+        true,
+      );
+    });
+
+    it.each([
+      "find . -exec rm a/b \\;",
+      "find . -ok rm a/b \\;",
+      "fd -x rm a/b",
+      "fd -H -x rm a/b",
+      "fd -e C -x rm a/b",
+      "fd -x rm a/b \\; -H",
+      "find . -exec rm a/b \\; -C",
+      "sudo rm a/b",
+      "time rm a/b",
+    ])("is the unit's own for %s", (unit) => {
+      expect(executedUnitOf(unit, words(unit))?.runsInAnotherDirectory).toBe(
+        false,
+      );
+    });
+  });
+
+  describe("a terminator only an exec flag ends", () => {
+    it.each([
+      ["time rm x \\; /etc/passwd", "rm x \\; /etc/passwd"],
+      ["timeout 5 rm x + /etc/passwd", "rm x + /etc/passwd"],
+      ["sudo fd -x rm a/b \\; -C sub", "rm a/b"],
+      ["find . -exec rm {} \\; -print", "rm {}"],
+    ])("names what %s runs as %s", (unit, expected) => {
+      expect(executedUnitOf(unit, words(unit))?.text).toBe(expected);
+    });
+  });
+
+  describe("whether the command it runs reaches a shell or a template", () => {
+    it.each([
+      "parallel rm a/b ::: x",
+      "parallel --wd=sub rm a/b ::: x",
+      "watch rm a/b",
+      "sudo rush rm a/b",
+    ])("does for %s", (unit) => {
+      expect(executedUnitOf(unit, words(unit))?.runsOpaqueCommandLine).toBe(
+        true,
+      );
+    });
+
+    it.each(["sudo rm a/b", "find . -execdir rm a/b \\;", "time rm a/b"])(
+      "does not for %s",
+      (unit) => {
+        expect(executedUnitOf(unit, words(unit))?.runsOpaqueCommandLine).toBe(
+          false,
+        );
+      },
+    );
+  });
 });
 
 describe("floorExemptionOf", () => {
@@ -506,7 +591,7 @@ describe("floorExemptionOf", () => {
 
     it("still names the payload for display", () => {
       const unit = "xargs -I{} sh -c 'grep -l x {}'";
-      expect(executedUnitOf(unit, words(unit))).toBe("grep -l x {}");
+      expect(executedUnitOf(unit, words(unit))?.text).toBe("grep -l x {}");
       expect(isTransparent(unit)).toBe(false);
     });
   });
@@ -678,100 +763,6 @@ describe("floorExemptionOf", () => {
     });
   });
 
-  describe("a config-declared wrapper", () => {
-    it("is not a wrapper until the vocabulary names it", () => {
-      expect(classifyWrapperWords(words("rtk git push"))).toBeUndefined();
-      expect(classifyWrapperWords(words("rtk git push"), { rtk: {} })).toBe(
-        "indirection",
-      );
-    });
-
-    it("peels a declared prefix wrapper to its subcommand", () => {
-      expect(
-        executedUnitOf("rtk git push", words("rtk git push"), { rtk: {} }),
-      ).toBe("git push");
-    });
-
-    it("skips the option values the declaration names", () => {
-      const unit = "mytool -o out git push";
-      expect(executedUnitOf(unit, words(unit), { mytool: {} })).toBe(
-        "out git push",
-      );
-      expect(
-        executedUnitOf(unit, words(unit), {
-          mytool: { valueTakingOptions: ["-o"] },
-        }),
-      ).toBe("git push");
-    });
-
-    it("skips a leading operand the declaration names", () => {
-      const unit = "myrun 5 git push";
-      expect(executedUnitOf(unit, words(unit), { myrun: {} })).toBe(
-        "5 git push",
-      );
-      expect(
-        executedUnitOf(unit, words(unit), {
-          myrun: { leadingOperand: true },
-        }),
-      ).toBe("git push");
-    });
-
-    it("is a wrapper only after its exec flag is present", () => {
-      const vocabulary = {
-        myfind: { kind: "exec" as const, execFlags: ["-run"] },
-      };
-      expect(
-        classifyWrapperWords(words("myfind . -name x"), vocabulary),
-      ).toBeUndefined();
-      expect(
-        classifyWrapperWords(words("myfind . -run rm"), vocabulary),
-      ).toBe("indirection");
-      expect(
-        executedUnitOf(
-          "myfind . -run rm {}",
-          words("myfind . -run rm {}"),
-          vocabulary,
-        ),
-      ).toBe("rm {}");
-    });
-  });
-
-  describe("a wrapper declared floor: inherit", () => {
-    const vocabulary = { rtk: { floor: "inherit" as const } };
-
-    it("earns the declared exemption for a literal subcommand", () => {
-      expect(
-        floorExemptionOf(words("rtk git push"), { writesViaRedirect: false }, vocabulary),
-      ).toBe("declared");
-    });
-
-    it("keeps the floor without the declaration", () => {
-      expect(
-        floorExemptionOf(words("rtk git push"), { writesViaRedirect: false }),
-      ).toBeUndefined();
-    });
-
-    it("prefers a more specific audited reason", () => {
-      expect(
-        floorExemptionOf(words("xargs grep foo"), { writesViaRedirect: false }, {
-          xargs: { floor: "inherit" },
-        }),
-      ).toBe("core-reader");
-    });
-
-    it("still refuses an inline-shell payload", () => {
-      expect(
-        floorExemptionOf(words("rtk sh -c 'rm x'"), { writesViaRedirect: false }, vocabulary),
-      ).toBeUndefined();
-    });
-
-    it("still refuses a head that is not a literal command name", () => {
-      expect(
-        floorExemptionOf(words("rtk time $(echo rm)"), { writesViaRedirect: false }, vocabulary),
-      ).toBeUndefined();
-    });
-  });
-
   describe("a sudo layer", () => {
     it.each([
       ["sudo -e cat", "-e edits its operands as files"],
@@ -911,7 +902,7 @@ describe("floorExemptionOf", () => {
         "xargs --version cat x",
       ])("names cat x past the flag in %s", (unit) => {
         expect(isTransparent(unit)).toBe(true);
-        expect(executedUnitOf(unit, words(unit))).toBe("cat x");
+        expect(executedUnitOf(unit, words(unit))?.text).toBe("cat x");
       });
 
       it.each([

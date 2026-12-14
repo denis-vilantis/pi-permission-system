@@ -1,4 +1,4 @@
-import type { DecisionSource } from "#src/authority/decision-source";
+import type { Decider } from "#src/authority/decider";
 import type { PromptPermissionDetails } from "#src/authority/permission-prompter";
 import type { PromptPayload } from "#src/presentation/prompt-payload";
 import type { PermissionDecisionEvent } from "#src/service/permission-events";
@@ -54,6 +54,10 @@ export interface GateDescriptor {
    */
   preResolved?: {
     state: PermissionState;
+    /** The rule origin of the rule that resolved `state`. */
+    origin: PermissionCheckResult["origin"];
+    /** Set when the fail-closed floor rewrote that rule. */
+    ruleFloor?: PermissionCheckResult["ruleFloor"];
   };
   /**
    * When set, the runner uses this pre-computed check result directly
@@ -87,7 +91,7 @@ export interface GateBypass {
    * and the runner relays it onto the log entry rather than inferring one from
    * the event name (#726). Required, so a bypass added later cannot omit it.
    */
-  decidedBy: DecisionSource;
+  decidedBy: Decider;
   /** Optional review log entry to emit. */
   log?: { event: string; details: Record<string, unknown> };
   /** Optional decision event to emit. */
@@ -123,7 +127,10 @@ export function preResolvedCheckOf(
       state: descriptor.preResolved.state,
       toolName: descriptor.surface,
       source: "tool",
-      origin: "builtin",
+      origin: descriptor.preResolved.origin,
+      ...(descriptor.preResolved.ruleFloor === undefined
+        ? {}
+        : { ruleFloor: descriptor.preResolved.ruleFloor }),
     };
   }
   return null;
@@ -142,9 +149,6 @@ export function preResolvedCheckOf(
  * session fast path takes only a session `allow`, so any other session-sourced
  * check reaches the deny/ask/allow gate and a `deny` blocks there. `SessionRules`
  * records only allows, so that combination is unreachable today.
- *
- * Yolo needs no clause: `resolveYoloGrant` matches an `allow` of origin
- * `yolo` and an `ask`, never a `deny`.
  */
 export function isUnconditionalDeny(gate: GateResult): boolean {
   if (!isGateDescriptor(gate)) {

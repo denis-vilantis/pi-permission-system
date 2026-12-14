@@ -22,23 +22,48 @@ describe("preResolvedCheckOf", () => {
     const preCheck = makeCheckResult({ state: "deny", matchedPattern: "rm *" });
     const descriptor = makeDescriptor({
       preCheck,
-      preResolved: { state: "allow" },
+      preResolved: {
+        state: "allow",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
+      },
     });
 
     expect(preResolvedCheckOf(descriptor)).toBe(preCheck);
   });
 
-  it("synthesizes a builtin tool check from preResolved", () => {
+  it("synthesizes a tool check reporting the origin preResolved carries", () => {
     const descriptor = makeDescriptor({
       surface: "skill",
-      preResolved: { state: "ask" },
+      preResolved: {
+        state: "ask",
+        origin: { layer: "config", scope: "project", file: "/project.json" },
+      },
     });
 
     expect(preResolvedCheckOf(descriptor)).toEqual({
       state: "ask",
       toolName: "skill",
       source: "tool",
-      origin: "builtin",
+      origin: { layer: "config", scope: "project", file: "/project.json" },
+    });
+  });
+
+  it("reports the floor preResolved carries", () => {
+    const descriptor = makeDescriptor({
+      surface: "skill",
+      preResolved: {
+        state: "ask",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
+        ruleFloor: "fail-closed",
+      },
+    });
+
+    expect(preResolvedCheckOf(descriptor)).toEqual({
+      state: "ask",
+      toolName: "skill",
+      source: "tool",
+      origin: { layer: "config", scope: "global", file: "/global.json" },
+      ruleFloor: "fail-closed",
     });
   });
 
@@ -59,7 +84,10 @@ describe("isUnconditionalDeny", () => {
   it("accepts a descriptor whose preResolved state denies", () => {
     const descriptor = makeDescriptor({
       surface: "skill",
-      preResolved: { state: "deny" },
+      preResolved: {
+        state: "deny",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
+      },
     });
 
     expect(isUnconditionalDeny(descriptor)).toBe(true);

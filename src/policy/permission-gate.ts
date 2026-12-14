@@ -1,6 +1,9 @@
-import type { DecisionSource } from "#src/authority/decision-source";
+import type { Decider } from "#src/authority/decider";
 import type { PermissionPromptDecision } from "#src/authority/permission-dialog";
-import type { SessionGrantWidth } from "#src/session/approval-grant";
+import type {
+  ApprovalGrant,
+  SessionGrantWidth,
+} from "#src/session/approval-grant";
 
 /**
  * Result of applying the permission gate.
@@ -13,7 +16,7 @@ import type { SessionGrantWidth } from "#src/session/approval-grant";
 export type PermissionGateResult =
   | {
       action: "allow";
-      decidedBy: DecisionSource;
+      decidedBy: Decider;
       /**
        * Set when the human granted the ask for the whole session, carrying the
        * width to record it at.
@@ -21,10 +24,16 @@ export type PermissionGateResult =
        * One field rather than a `forSession` flag beside a width: the width is
        * meaningless without the grant, and two optional fields could represent
        * a width for a grant that never happened.
+       *
+       * `grants` is present when an authorizer link narrowed the ask, naming
+       * what the narrowed answer covers in place of the caller's suggestion.
        */
-      sessionGrant?: { width: SessionGrantWidth };
+      sessionGrant?: {
+        width: SessionGrantWidth;
+        grants?: readonly ApprovalGrant[];
+      };
     }
-  | { action: "block"; decidedBy: DecisionSource; reason: string };
+  | { action: "block"; decidedBy: Decider; reason: string };
 
 /** Everything the gate needs — no direct dependency on ExtensionContext. */
 export interface PermissionGateParams {
@@ -64,7 +73,7 @@ export interface PermissionGateParams {
    * what every resolution of this gate shares, and the decider is by
    * definition not shared (#726).
    */
-  decidedByRule: DecisionSource;
+  decidedByRule: Decider;
 
   /** Message strings/factories for each outcome. */
   messages: {
@@ -123,8 +132,13 @@ export async function applyPermissionGate(
       return {
         action: "allow",
         decidedBy,
-        // Absent means the width every producer chose before #813.
-        sessionGrant: { width: decision.sessionGrantWidth ?? "proven" },
+        sessionGrant: {
+          // Absent means the width every producer chose before #813.
+          width: decision.sessionGrantWidth ?? "proven",
+          ...(decision.narrowedGrants === undefined
+            ? {}
+            : { grants: decision.narrowedGrants }),
+        },
       };
     }
     return { action: "allow", decidedBy };

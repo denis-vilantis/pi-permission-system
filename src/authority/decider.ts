@@ -1,9 +1,16 @@
+import type {
+  RuleOrigin,
+  ScopedPolicyFile,
+  ScopeName,
+  SessionGrantedBy,
+} from "#src/types";
+
 /**
  * What decided a permission request, recorded at the site that decided it.
  *
- * The decision paths are already distinct in the code — a session hit, a yolo
- * grant, an infrastructure read, a config rule, a chain link, a human at a
- * dialog, an unreachable authority — and each one knows what it is at the
+ * The decision paths are already distinct in the code — a session hit, an
+ * auto-approval, an infrastructure read, a config rule, a chain link, a human
+ * at a dialog, an unreachable authority — and each one knows what it is at the
  * moment it decides. This is that fact, carried to the record instead of being
  * discarded and re-guessed from an event name downstream.
  *
@@ -17,7 +24,16 @@
 /** Which human-facing surface the operator answered on. */
 export type UserDecisionSurface = "dialog" | "select";
 
-export type DecisionSource =
+/** What turned auto-approve on: the `--auto-approve` launch flag, or the session command. */
+export type AutoApproveSetter = "flag" | "command";
+
+/**
+ * Which asks an auto-approve scope covers: this node's own, every forwarded
+ * one, or the forwarded asks of one requesting agent.
+ */
+export type AutoApproveScopeKind = "own" | "forwarded" | "agent";
+
+export type Decider =
   /** A human ruled, at the inline dialog or the `select`/`input` fallback. */
   | { kind: "user"; via: UserDecisionSurface }
   /** A registered `authorizerChain` link ruled; `name` is the configured name. */
@@ -32,16 +48,21 @@ export type DecisionSource =
       kind: "rule";
       surface: string;
       pattern: string | null;
-      origin: string | null;
+      origin: RuleOrigin | null;
     }
   /** A session-scoped grant the operator made earlier in this session. */
   | { kind: "session_approval"; surface: string; pattern: string | null }
   /**
-   * `yoloMode`. `pattern` preserves the ask's matched rule — including a
-   * synthetic sentinel such as `<opaque-bash-wrapper>` — which is what makes a
-   * yolo grant over a synthesized ask legible.
+   * The session's auto-approve terminal allowed an ask every chain link
+   * deferred. `setter` names what turned it on and `scope` which of its scopes
+   * covered the ask; the requesting agent of an `agent` scope is already on
+   * the record that carries this.
    */
-  | { kind: "yolo"; pattern: string | null }
+  | {
+      kind: "auto_approve";
+      setter: AutoApproveSetter;
+      scope: AutoApproveScopeKind;
+    }
   /** A Pi infrastructure read, allowed by containment rather than by a rule. */
   | { kind: "infrastructure_read" }
   /**
@@ -67,11 +88,11 @@ export type DecisionSource =
   | {
       kind: "forwarded";
       responderSessionId: string | null;
-      decision: DecisionSource | null;
+      decision: Decider | null;
     };
 
 /**
- * How deep a `forwarded` chain may nest before {@link asDecisionSource} gives
+ * How deep a `forwarded` chain may nest before {@link asDecider} gives
  * up.
  *
  * Forwarding is depth-1 by invariant (child → root) and a relay hop makes it
@@ -79,10 +100,10 @@ export type DecisionSource =
  * value is read off disk: a recursive reader over a file another process wrote
  * is a stack-overflow surface, and the fail-closed answer is to stop.
  */
-export const MAX_DECISION_SOURCE_DEPTH = 4;
+export const MAX_DECIDER_DEPTH = 4;
 
 /**
- * Narrow an unknown value to a {@link DecisionSource}, or `undefined`.
+ * Narrow an unknown value to a {@link Decider}, or `undefined`.
  *
  * Lives beside its type so a new variant updates the guard next door, following
  * `asPromptPayload` and `isPermissionDecisionState`. All-or-nothing: a
@@ -90,8 +111,8 @@ export const MAX_DECISION_SOURCE_DEPTH = 4;
  * half-parsed record, because a provenance record that names a decider who did
  * not decide is worse than one that names none.
  */
-export function asDecisionSource(value: unknown): DecisionSource | undefined {
-  return narrowSource(value, MAX_DECISION_SOURCE_DEPTH);
+export function asDecider(value: unknown): Decider | undefined {
+  return narrowDecider(value, MAX_DECIDER_DEPTH);
 }
 
 /**
@@ -107,14 +128,14 @@ export function asDecisionSource(value: unknown): DecisionSource | undefined {
  * separate fact, carried on the record itself and (for a served decision) on
  * the bus event's `forwarding` context.
  *
- * Bounded by {@link MAX_DECISION_SOURCE_DEPTH} like its sibling guard. A value
+ * Bounded by {@link MAX_DECIDER_DEPTH} like its sibling guard. A value
  * read off disk is already bounded there, and a locally-built one nests once
  * per hop, so the bound is insurance rather than a working limit; reaching it
  * yields the deepest frame seen, which reads as "decided elsewhere".
  */
-export function effectiveDecider(source: DecisionSource): DecisionSource {
+export function effectiveDecider(source: Decider): Decider {
   let decider = source;
-  for (let hop = 0; hop < MAX_DECISION_SOURCE_DEPTH; hop++) {
+  for (let hop = 0; hop < MAX_DECIDER_DEPTH; hop++) {
     if (decider.kind !== "forwarded" || decider.decision === null) {
       return decider;
     }
@@ -123,10 +144,10 @@ export function effectiveDecider(source: DecisionSource): DecisionSource {
   return decider;
 }
 
-function narrowSource(
+function narrowDecider(
   value: unknown,
   depthBudget: number,
-): DecisionSource | undefined {
+): Decider | undefined {
   const candidate = asObject(value);
   if (!candidate) return undefined;
 
@@ -139,10 +160,8 @@ function narrowSource(
       return narrowRule(candidate);
     case "session_approval":
       return narrowSessionApproval(candidate);
-    case "yolo":
-      return isNullableString(candidate.pattern)
-        ? { kind: "yolo", pattern: candidate.pattern }
-        : undefined;
+    case "auto_approve":
+      return narrowAutoApprove(candidate);
     case "infrastructure_read":
       return { kind: "infrastructure_read" };
     case "unavailable":
@@ -162,16 +181,26 @@ function narrowSource(
   }
 }
 
-function narrowUser(
-  candidate: Record<string, unknown>,
-): DecisionSource | undefined {
+function narrowUser(candidate: Record<string, unknown>): Decider | undefined {
   const via = USER_DECISION_SURFACES.find((entry) => entry === candidate.via);
   return via ? { kind: "user", via } : undefined;
 }
 
+function narrowAutoApprove(
+  candidate: Record<string, unknown>,
+): Decider | undefined {
+  const setter = AUTO_APPROVE_SETTERS.find(
+    (entry) => entry === candidate.setter,
+  );
+  const scope = AUTO_APPROVE_SCOPE_KINDS.find(
+    (entry) => entry === candidate.scope,
+  );
+  return setter && scope ? { kind: "auto_approve", setter, scope } : undefined;
+}
+
 function narrowUnanswered(
   candidate: Record<string, unknown>,
-): DecisionSource | undefined {
+): Decider | undefined {
   const { timeoutMs } = candidate;
   return typeof timeoutMs === "number" &&
     Number.isFinite(timeoutMs) &&
@@ -182,7 +211,7 @@ function narrowUnanswered(
 
 function narrowAuthorizer(
   candidate: Record<string, unknown>,
-): DecisionSource | undefined {
+): Decider | undefined {
   const verdict = AUTHORIZER_VERDICTS.find(
     (entry) => entry === candidate.verdict,
   );
@@ -201,13 +230,13 @@ function narrowAuthorizer(
   };
 }
 
-function narrowRule(
-  candidate: Record<string, unknown>,
-): DecisionSource | undefined {
+function narrowRule(candidate: Record<string, unknown>): Decider | undefined {
+  const origin =
+    candidate.origin === null ? null : narrowRuleOrigin(candidate.origin);
   if (
     typeof candidate.surface !== "string" ||
     !isNullableString(candidate.pattern) ||
-    !isNullableString(candidate.origin)
+    origin === undefined
   ) {
     return undefined;
   }
@@ -215,13 +244,64 @@ function narrowRule(
     kind: "rule",
     surface: candidate.surface,
     pattern: candidate.pattern,
-    origin: candidate.origin,
+    origin,
   };
+}
+
+/**
+ * Narrow a rule origin read off the wire. A string, the shape a serving node
+ * older than the structured origin sends, is rejected with the rest of the
+ * record: the requesting node then records the answer without its decider.
+ */
+function narrowRuleOrigin(value: unknown): RuleOrigin | undefined {
+  const candidate = asObject(value);
+  if (!candidate) return undefined;
+  switch (candidate.layer) {
+    case "baseline":
+      return { layer: "baseline" };
+    case "session":
+      return typeof candidate.grantedBy === "string" &&
+        isSessionGrantedBy(candidate.grantedBy)
+        ? { layer: "session", grantedBy: candidate.grantedBy }
+        : undefined;
+    case "config": {
+      const policyFile = narrowScopedPolicyFile(candidate);
+      return policyFile ? { layer: "config", ...policyFile } : undefined;
+    }
+    case "default": {
+      if (candidate.scope === undefined && candidate.file === undefined) {
+        return { layer: "default" };
+      }
+      const policyFile = narrowScopedPolicyFile(candidate);
+      return policyFile ? { layer: "default", ...policyFile } : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function narrowScopedPolicyFile(
+  candidate: Record<string, unknown>,
+): ScopedPolicyFile | undefined {
+  const { scope, file } = candidate;
+  return typeof scope === "string" &&
+    isScopeName(scope) &&
+    typeof file === "string"
+    ? { scope, file }
+    : undefined;
+}
+
+function isScopeName(value: string): value is ScopeName {
+  return Object.hasOwn(SCOPE_NAMES, value);
+}
+
+function isSessionGrantedBy(value: string): value is SessionGrantedBy {
+  return Object.hasOwn(SESSION_GRANTED_BY, value);
 }
 
 function narrowSessionApproval(
   candidate: Record<string, unknown>,
-): DecisionSource | undefined {
+): Decider | undefined {
   if (
     typeof candidate.surface !== "string" ||
     !isNullableString(candidate.pattern)
@@ -237,14 +317,14 @@ function narrowSessionApproval(
 
 /**
  * The inner decision is narrowed against a decremented budget, so a chain
- * deeper than {@link MAX_DECISION_SOURCE_DEPTH} is rejected whole rather than
+ * deeper than {@link MAX_DECIDER_DEPTH} is rejected whole rather than
  * truncated — a truncated chain would silently attribute the decision to the
  * last frame that fit.
  */
 function narrowForwarded(
   candidate: Record<string, unknown>,
   depthBudget: number,
-): DecisionSource | undefined {
+): Decider | undefined {
   if (depthBudget <= 0 || !isNullableString(candidate.responderSessionId)) {
     return undefined;
   }
@@ -255,7 +335,7 @@ function narrowForwarded(
       decision: null,
     };
   }
-  const decision = narrowSource(candidate.decision, depthBudget - 1);
+  const decision = narrowDecider(candidate.decision, depthBudget - 1);
   return decision
     ? {
         kind: "forwarded",
@@ -271,6 +351,38 @@ const USER_DECISION_SURFACES = [
 ] as const satisfies readonly UserDecisionSurface[];
 
 const AUTHORIZER_VERDICTS = ["allow", "deny"] as const;
+
+/**
+ * Every scope name, as a table that fails to compile when a scope is added to
+ * or removed from {@link ScopeName}; `authority/` may not import a runtime
+ * table from `policy/`, so the narrowing keeps its own.
+ */
+const SCOPE_NAMES = {
+  global: true,
+  "global-local": true,
+  project: true,
+  "project-local": true,
+  agent: true,
+  "project-agent": true,
+} as const satisfies Record<ScopeName, true>;
+
+/** Every way a session rule is granted, exhaustive like {@link SCOPE_NAMES}. */
+const SESSION_GRANTED_BY = {
+  prompt: true,
+  forwarded: true,
+  serving: true,
+} as const satisfies Record<SessionGrantedBy, true>;
+
+const AUTO_APPROVE_SETTERS = [
+  "flag",
+  "command",
+] as const satisfies readonly AutoApproveSetter[];
+
+const AUTO_APPROVE_SCOPE_KINDS = [
+  "own",
+  "forwarded",
+  "agent",
+] as const satisfies readonly AutoApproveScopeKind[];
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)

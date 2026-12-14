@@ -12,7 +12,7 @@ import { z } from "zod";
  * (`config-schema.test.ts`) fails if the committed JSON drifts from this source.
  */
 
-/** Canonical hosted location of the generated JSON Schema (fork raw path). */
+/** Canonical hosted location of the generated JSON Schema (monorepo raw path). */
 export const PERMISSIONS_SCHEMA_URL =
   "https://raw.githubusercontent.com/denis-vilantis/pi-permission-system/main/schemas/permissions.schema.json";
 
@@ -368,59 +368,6 @@ const shellToolsSchema = z
     ],
   });
 
-const bashWrapperSchema = z
-  .strictObject({
-    floor: z
-      .union([z.literal("ask"), z.literal("inherit")])
-      .optional()
-      .meta({
-        description:
-          "How this wrapper's own verdict relates to the command it runs: 'ask' floors an allow (the built-in behavior), 'inherit' decides the unit by the subcommand's own bash rules.",
-        markdownDescription:
-          "How this wrapper's own verdict relates to the command it runs.\n\n- `\"ask\"` (default) is the built-in floor: an `allow` on the wrapper text is clamped up to `ask` unless an audited transparency clause applies.\n- `\"inherit\"` decides the unit by the **subcommand's** own `bash` rules, including when the wrapper matched only the universal fallback (`\"*\": \"ask\"`). A rule that names the wrapper (anything but `*`) still decides first, so `\"sudo *\": \"deny\"` is never weakened.\n\nInheriting accepts what the wrapper hides: `xargs`, `find -exec`, and `parallel` feed operands the path surfaces never see, and `sudo`/`doas` add privilege this package does not model. The review log records `floorExemption: \"declared\"` on every unit this lets through.",
-        default: "ask",
-      }),
-    kind: z
-      .union([z.literal("prefix"), z.literal("exec")])
-      .optional()
-      .meta({
-        description:
-          "'prefix' runs the command that follows the wrapper; 'exec' runs a per-result command after one of execFlags. Defaults to 'prefix'.",
-        default: "prefix",
-      }),
-    execFlags: z.array(z.string().min(1)).optional().meta({
-      description:
-        "For kind 'exec', the flags that begin the subcommand (e.g. ['-exec', '-ok']). Required for a config-declared exec wrapper.",
-      markdownDescription:
-        "For `kind: \"exec\"`, the flags that begin the subcommand — `['-exec', '-execdir']` for a `find`-like tool. Required: an exec wrapper with no flags would floor a bare call for no reason.",
-    }),
-    valueTakingOptions: z.array(z.string().min(1)).optional().meta({
-      description:
-        "For kind 'prefix', the wrapper options that consume the next word, so a value is not mistaken for the subcommand (e.g. ['-u', '--user']).",
-      markdownDescription:
-        "For `kind: \"prefix\"`, the wrapper options that consume the next word, so an option's value is not mistaken for the subcommand — `-u` in `sudo -u www-data rm x`. A missing entry misplaces where the subcommand starts, which is a bypass, so declare only options you are sure of.",
-    }),
-    leadingOperand: z.boolean().optional().meta({
-      description:
-        "For kind 'prefix', the first bare word is an operand (a duration, a lock file) rather than the command.",
-      default: false,
-    }),
-  })
-  .meta({
-    description:
-      "One config-declared command wrapper: its floor, and — for a command the package does not know — how to find the subcommand it runs.",
-  });
-
-const bashWrappersSchema = z
-  .record(z.string().min(1), bashWrapperSchema)
-  .superRefine(rejectUnusableWrapperDeclarations)
-  .meta({
-    description:
-      "Config-declared command wrappers, keyed by command basename: extend the wrapper vocabulary and/or make a wrapper decide by the command it runs.",
-    markdownDescription:
-      'Config-declared command wrappers, keyed by command **basename** (`rtk`, `xargs`, `sudo`), consulted wherever the built-in `INDIRECTION_WRAPPER_NAMES` table is.\n\nAn entry does one or both of:\n\n- **Extend the vocabulary.** Name a wrapper the package does not know, so its `allow` is floored to `ask` instead of riding a permissive rule ungated. An unknown wrapper is *weaker* than a known one today: bash patterns are anchored, so `git push *: deny` never matches `rtk git push`.\n- **Change the floor.** `floor: "inherit"` decides the unit by the subcommand\'s own rules, like the built-in `time`/`timeout` transparency.\n\n```json\n"bashWrappers": {\n  "rtk":   { "floor": "inherit" },\n  "xargs": { "floor": "inherit" },\n  "mytool": { "kind": "prefix", "floor": "inherit", "valueTakingOptions": ["-o"] },\n  "myfind": { "kind": "exec", "execFlags": ["-run"], "floor": "inherit" }\n}\n```\n\nOnly `floor` is honored for a built-in name: its option arity is package-audited, because a wrong table silently misplaces the subcommand start (`sudo -e`, `time --out`).\n\n**Merge order:** shallow-merge by command name across global → project. A project entry replaces one name\'s declaration, never clears the rest.',
-  });
-
 const declaredEffectSchema = z.enum(["read", "write"]).meta({
   description:
     "A filesystem effect: read (the command only reads its path operands) or write (it may modify them).",
@@ -516,53 +463,7 @@ export const commandEffectsSchema = z
   });
 
 /**
- * Reject declarations whose shape cannot be honored.
- *
- * `exec` and `prefix` fields cannot be mixed: `execFlags` names the
- * subcommand boundary for an exec wrapper, while `valueTakingOptions` and
- * `leadingOperand` describe a prefix one. An `exec` wrapper without a flag
- * runs no subcommand per call and would floor a bare search for nothing.
- *
- * Whether a declaration re-states a built-in wrapper's option arity is a
- * warning, not a rejection (see `detectUnusableWrapperDeclarations` in the
- * loader): the arity is ignored for a built-in name, so the mistake buys more
- * prompting, not less, and the rest of the config should not fail closed.
- */
-function rejectUnusableWrapperDeclarations(
-  record: Record<string, z.infer<typeof bashWrapperSchema>>,
-  ctx: z.core.$RefinementCtx,
-): void {
-  for (const [name, declaration] of Object.entries(record)) {
-    if (declaration.kind === "exec") {
-      if (declaration.execFlags === undefined || declaration.execFlags.length === 0) {
-        ctx.addIssue({
-          code: "custom",
-          path: [name, "execFlags"],
-          message: "An 'exec' wrapper needs at least one exec flag.",
-        });
-      }
-      if (
-        declaration.valueTakingOptions !== undefined ||
-        declaration.leadingOperand !== undefined
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          path: [name],
-          message:
-            "'valueTakingOptions' and 'leadingOperand' describe a 'prefix' wrapper, not an 'exec' one.",
-        });
-      }
-    } else if (declaration.execFlags !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        path: [name, "execFlags"],
-        message: "'execFlags' requires 'kind: \"exec\"'.",
-      });
-    }
-  }
-}
-
-/** The on-disk config file shape.
+ * The on-disk config file shape.
  *
  * Every field is optional so partial global/project configs merge before the
  * runtime defaults are applied downstream (`normalizePermissionSystemConfig`).
@@ -590,11 +491,11 @@ export const unifiedConfigSchema = z
       default: true,
     }),
     yoloMode: z.boolean().optional().meta({
+      deprecated: true,
       description:
-        "Auto-approve ask-state permission checks, including subagent approval forwarding.",
+        "No longer read. Auto-approve is set per session: launch with --auto-approve or run /permission-system:auto-approve. Still accepted so an existing config is not rejected; remove it.",
       markdownDescription:
-        "Auto-approve `ask`-state permission checks, including subagent approval forwarding.\n\n⚠️ **Use with caution** — this disables all interactive confirmation prompts.",
-      default: false,
+        "**No longer read.** Auto-approve is set per session, never in a file: launch Pi with `--auto-approve`, or run `/permission-system:auto-approve on`.\n\nStill accepted so an existing config is not rejected fail-closed, but the value no longer takes effect. Remove it.",
     }),
     doublePressToConfirm: z.boolean().optional().meta({
       description:
@@ -689,7 +590,14 @@ export const unifiedConfigSchema = z
         default: [],
       }),
     authorizerChain: z
-      .array(z.string().min(1))
+      .array(
+        z.string().min(1).meta({
+          description:
+            "The name a chain link registered under through PermissionsService.registerAuthorizer(name, authorize), not a package name. The first-party @gotgenes/pi-permission-model-judge registers as model-judge. An unregistered name is skipped fail-safe.",
+          markdownDescription:
+            "The name a chain link registered under through `PermissionsService.registerAuthorizer(name, authorize)` \u2014 not the npm package name. The first-party [`@gotgenes/pi-permission-model-judge`](https://www.npmjs.com/package/@gotgenes/pi-permission-model-judge) registers as `model-judge`.\n\nA name nothing registered is skipped fail-safe with a warning, so a typo means more prompting, never less.",
+        }),
+      )
       .max(MAX_CONFIG_ARRAY_ITEMS)
       .optional()
       .meta({
@@ -698,10 +606,10 @@ export const unifiedConfigSchema = z
         markdownDescription:
           "Ordered names of registered **live-authority chain links** (e.g. a model judge) to consult before the terminal authorizer (the human, or the subagent-forwarding / headless-deny fallback).\n\nA link reviews an `ask` and returns `allow` / `deny` (with an optional teaching reason) / `defer` to the next link. Three invariants govern the chain:\n\n- **Config order wins.** The order here \u2014 not the order extensions register in \u2014 fixes the security-relevant chain order.\n- **Fail-safe skip.** A name with no registered link is skipped with a warning; the `ask` still reaches the terminal (more prompting, never less).\n- **Opt-in activation.** Installing a judge extension grants it no authority; a link decides nothing until you name it here.\n\nThe chain owner caps every verdict with a bounded-delegation checkpoint: a link's `allow` on an excluded surface (`external_directory` or `path`) is downgraded to `defer`, so a link cannot exceed your policy. The one exception is per ask: a link's `allow` on a bash `external_directory` ask whose every flagged path names nothing on disk below the filesystem root (and is not a proven write) is honored, and the review log records `authorizer_allow_licensed`.\n\nDefaults to an empty list (no links).",
         default: [],
+        examples: [["model-judge"]],
       }),
     permission: permissionSchema.optional(),
     shellTools: shellToolsSchema.optional(),
-    bashWrappers: bashWrappersSchema.optional(),
     commandEffects: commandEffectsSchema.optional(),
   })
   .meta({
@@ -709,7 +617,7 @@ export const unifiedConfigSchema = z
     description:
       "Unified config file combining runtime knobs and flat permission policy for pi-permission-system.",
     markdownDescription:
-      "Unified config file combining runtime knobs and flat permission policy for [pi-permission-system](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system).\n\nPlace at `~/.pi/agent/extensions/pi-permission-system/config.json` (global) or `<project>/.pi/extensions/pi-permission-system/config.json` (project).",
+      "Unified config file combining runtime knobs and flat permission policy for [pi-permission-system](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system).\n\nPlace at `~/.pi/agent/extensions/pi-permission-system/config.json` (global) or `<project>/.pi/extensions/pi-permission-system/config.json` (project); a machine-local `config.local.json` beside either takes the same keys and is read after it.",
   });
 
 /** A permission decision. */
@@ -726,9 +634,8 @@ export type FlatPermissionConfig = z.infer<typeof permissionSchema>;
 
 /** The `shellTools` map: tool name → shell-alias argument mapping. */
 export type ShellToolsConfig = z.infer<typeof shellToolsSchema>;
-
-/** The `bashWrappers` map: command basename → wrapper declaration. */
-export type BashWrappersConfig = z.infer<typeof bashWrappersSchema>;
+/** The scope a "for this session" path grant is recorded at. */
+export type SessionApprovalScope = "parent-dir" | "repo-root" | number;
 
 /** One declared command, or subcommand, in the `commandEffects` map. */
 export type CommandEffectsEntry = z.infer<typeof commandEffectsEntrySchema>;
@@ -743,9 +650,6 @@ export type UnifiedPermissionConfig = z.infer<typeof unifiedConfigSchema>;
 export type PromptNotificationChannel = z.infer<
   typeof promptNotificationChannelSchema
 >;
-
-/** The scope a "for this session" path grant is recorded at. */
-export type SessionApprovalScope = "parent-dir" | "repo-root" | number;
 
 /**
  * Derive the published JSON Schema (Draft 2020-12) from the zod source.

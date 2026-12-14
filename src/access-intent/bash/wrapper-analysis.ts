@@ -24,6 +24,13 @@ import type { ArgWord } from "./node-text";
 export interface CommandWord extends ArgWord {
   readonly text: string;
   readonly offset: number;
+  /**
+   * The absolute path the program's path resolver resolved this word to, set
+   * by the command enumerator; absent when it gave none. The wrapper analysis
+   * never reads it, and carries it along when it rebases a peeled layer's
+   * words.
+   */
+  readonly absoluteSpelling?: string;
 }
 
 /**
@@ -37,27 +44,6 @@ export interface CommandWord extends ArgWord {
 export type WrapperKind = "opaque-payload" | "indirection";
 
 /**
- * One command wrapper declared in config (`bashWrappers`), keyed by command
- * basename. A declaration can extend the vocabulary (an unknown wrapper) or
- * only change the floor of a built-in one; for a built-in name the arity
- * fields are ignored and reported as a config warning.
- *
- * `floor: "inherit"` decides the unit by the command it runs, the way the
- * audited exemptions already do. Everything else defaults to the built-in
- * behavior: an indirection wrapper's `allow` is floored to `ask`.
- */
-export interface WrapperDeclaration {
-  readonly floor?: "ask" | "inherit";
-  readonly kind?: "prefix" | "exec";
-  readonly execFlags?: readonly string[];
-  readonly valueTakingOptions?: readonly string[];
-  readonly leadingOperand?: boolean;
-}
-
-/** The declared wrapper vocabulary, keyed by command basename. */
-export type WrapperVocabulary = Readonly<Record<string, WrapperDeclaration>>;
-
-/**
  * Classify a command unit's words as a floored wrapper, or `undefined` for an
  * ordinary command. `words[0]` is the command name; a leading
  * `variable_assignment` prefix is already stripped by the caller. The command
@@ -68,16 +54,14 @@ export type WrapperVocabulary = Readonly<Record<string, WrapperDeclaration>>;
  * argument the enumerator does not re-parse (#481).
  *
  * `"indirection"`: an always-invoking prefix/exec wrapper
- * ({@link INDIRECTION_WRAPPER_NAMES}), a search tool
+ * ({@link INDIRECTION_WRAPPER_NAMES}), or a search tool
  * ({@link EXEC_CONDITIONAL_WRAPPERS}, `find`/`fd`) carrying a per-result exec
- * flag, or a config-declared wrapper that runs a following command. The inner
- * command is a visible argument that a `<cmd> *` rule would otherwise never
- * match (#490). A bare `find`/`fd` search, or a declared `exec` wrapper with no
- * exec flag, runs no subcommand and is not flagged.
+ * flag — the inner command is a visible argument that a `<cmd> *` rule would
+ * otherwise never match (#490). A bare `find`/`fd` search runs no subcommand and
+ * is not flagged.
  */
 export function classifyWrapperWords(
   words: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
 ): WrapperKind | undefined {
   const commandName = wrapperName(words);
   if (commandName === undefined) return undefined;
@@ -87,12 +71,8 @@ export function classifyWrapperWords(
     return "opaque-payload";
   }
   if (INDIRECTION_WRAPPER_NAMES.has(commandName)) return "indirection";
-  if (execFlagIndex(commandName, args, vocabulary) !== -1) {
-    return "indirection";
-  }
-  const declared = declaredWrapper(commandName, vocabulary);
-  if (declared === undefined || declared.kind === "exec") return undefined;
-  return "indirection";
+  if (execFlagIndex(commandName, args) !== -1) return "indirection";
+  return undefined;
 }
 
 /**
@@ -109,19 +89,16 @@ export function classifyWrapperWords(
  * (`bash -c`), so each caller decides for itself what reading past the end of
  * `words` is worth.
  */
-export function inlineShellPayloadIndex(
-  words: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
-): number {
+export function inlineShellPayloadIndex(words: readonly CommandWord[]): number {
   let base = 0;
   let current = words;
 
   for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth++) {
     const direct = directPayloadIndex(current);
     if (direct !== -1) return base + direct;
-    if (classifyWrapperWords(current, vocabulary) !== "indirection") return -1;
+    if (classifyWrapperWords(current) !== "indirection") return -1;
 
-    const start = innerCommandIndex(current, vocabulary);
+    const start = innerCommandIndex(current);
     if (start === -1 || start >= current.length) return -1;
     const end = execTerminatorIndex(current, start);
     base += start;
@@ -155,24 +132,103 @@ function directPayloadIndex(words: readonly CommandWord[]): number {
  * The command a wrapper unit actually runs, or `null` when it cannot be
  * established or adds nothing over the unit itself.
  *
- * Display-only (ADR 0011 §3.5, #713): the result names what runs, including
- * the payload of an inline shell, so it deliberately looks *past* a `sh -c`
- * layer that the gate must not look past. Because it is shown on a decision
+ * Read for display (ADR 0011 §3.5, #713) and to tighten, never to relieve: the
+ * result names what runs, including the payload of an inline shell, so it
+ * deliberately looks *past* a `sh -c` layer that no relief may look past. The
+ * enumerator re-parses it into the units a deny is read from, where a misread
+ * can only deny too much. Because it is shown on a decision
  * surface, the rule is to fail to `null` rather than to a guess — an
  * unrecognized option shape yields nothing rather than a remainder that might
  * name the wrong command.
  *
  * Nested wrappers unwrap to the innermost command (`sudo timeout 5 xargs grep
  * foo` → `grep foo`), bounded by {@link MAX_UNWRAP_DEPTH}.
+ *
+ * A peeled command comes with its words, rebased onto its text, so a caller
+ * can read what each word of the command that runs was resolved to; an inline
+ * shell's payload is one word of the unit, unparsed, and comes with none.
  */
 export function executedUnitOf(
   unitText: string,
   words: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
-): string | null {
-  const unwrapped = unwrapIndirection(words, unitText, vocabulary);
-  const text = unwrapped.kind === "opaque" ? unwrapped.payload : unwrapped.text;
-  return nothingNew(text, unitText);
+): ExecutedUnit | null {
+  const unwrapped = unwrapIndirection(words, unitText);
+  const facts = {
+    runsInAnotherDirectory: unwrapped.runsInAnotherDirectory,
+    runsOpaqueCommandLine: unwrapped.peeled.some(runsOpaqueCommandLine),
+  };
+  if (unwrapped.kind === "opaque") {
+    const payload = nothingNew(unwrapped.payload, unitText);
+    return payload === null ? null : { text: payload, words: [], ...facts };
+  }
+  const text = nothingNew(unwrapped.text, unitText);
+  return text === null ? null : { text, words: unwrapped.words, ...facts };
+}
+
+/** The command a wrapper unit runs, and the words it is made of. */
+export interface ExecutedUnit {
+  readonly text: string;
+  /**
+   * The command's words, each offset rebased onto {@link text}; empty for an
+   * inline shell's payload, whose words were never parsed.
+   */
+  readonly words: readonly CommandWord[];
+  /**
+   * True when a peeled layer runs the command in a directory other than the
+   * unit's (`find -execdir`, in each match's directory; `fd -C <dir>`), so a
+   * relative word of it does not name what it names in the unit.
+   */
+  readonly runsInAnotherDirectory: boolean;
+  /**
+   * True when a peeled layer hands its command line to a shell or a template
+   * ({@link OPAQUE_COMMAND_LINE_WRAPPERS}), so its words are not run as the
+   * peel reads them.
+   */
+  readonly runsOpaqueCommandLine: boolean;
+}
+
+/**
+ * True when a peeled layer runs its command in another directory: it hands
+ * the command to an exec flag that runs it in each result's directory
+ * ({@link DIRECTORY_CHANGING_EXEC_FLAGS}; the flag is the layer's last word,
+ * since the peel ends a layer at the command it runs), or it carries an
+ * option that moves the wrapper itself ({@link BASE_DIRECTORY_OPTIONS}),
+ * before the command or after the terminator that ends it (`fd -x rm a \;
+ * -C sub`), where the wrapper reads its own words again.
+ */
+function movesWorkingDirectory(
+  layer: readonly CommandWord[],
+  afterTerminator: readonly CommandWord[],
+): boolean {
+  const name = wrapperName(layer);
+  if (name === undefined) return false;
+  const flag = layer.at(-1)?.text;
+  if (
+    flag !== undefined &&
+    DIRECTORY_CHANGING_EXEC_FLAGS.get(name)?.has(flag)
+  ) {
+    return true;
+  }
+  const option = BASE_DIRECTORY_OPTIONS.get(name);
+  return (
+    option !== undefined &&
+    [...layer.slice(1), ...afterTerminator].some(({ text }) =>
+      namesOption(text, option),
+    )
+  );
+}
+
+/**
+ * True when `word` spells `option`: its long name, alone or `=`-attached, or
+ * a short-flag cluster holding its letter (`-C`, `-Cdir`, `-HC`), read as
+ * clap reads one.
+ */
+function namesOption(
+  word: string,
+  option: { readonly short: string; readonly long: string },
+): boolean {
+  if (word === option.long || word.startsWith(`${option.long}=`)) return true;
+  return /^-[^-]/.test(word) && word.slice(1).includes(option.short);
 }
 
 /**
@@ -225,16 +281,13 @@ export function executedUnitOf(
 export function floorExemptionOf(
   words: readonly CommandWord[],
   statement: { readonly writesViaRedirect: boolean },
-  vocabulary?: WrapperVocabulary,
 ): FloorExemption | undefined {
-  if (classifyWrapperWords(words, vocabulary) !== "indirection") {
-    return undefined;
-  }
+  if (classifyWrapperWords(words) !== "indirection") return undefined;
   if (namesNoCommand(words)) return "no-command";
 
   // Only the peeled words matter here, so the walk is handed no source span to
   // cut from — the text slice is `executedUnitOf`'s product, not this one's.
-  const unwrapped = unwrapIndirection(words, "", vocabulary);
+  const unwrapped = unwrapIndirection(words, "");
   if (
     unwrapped.kind === "opaque" ||
     unwrapped.peeled.length === 0 ||
@@ -248,11 +301,8 @@ export function floorExemptionOf(
   const provesRead =
     proveCommandEffect(head, unwrapped.words.slice(1)).effect === "read";
   if (provesRead && !statement.writesViaRedirect) return "core-reader";
-  if (onlyModifiesExecution(unwrapped.peeled, unwrapped.words, vocabulary)) {
-    return "execution-modifier";
-  }
-  return declaredInheritanceApplies(words, unwrapped.words, vocabulary)
-    ? "declared"
+  return onlyModifiesExecution(unwrapped.peeled, unwrapped.words)
+    ? "execution-modifier"
     : undefined;
 }
 
@@ -298,32 +348,6 @@ function carriesComputedWord(layer: readonly CommandWord[]): boolean {
 }
 
 /**
- * True when config declared this wrapper `floor: "inherit"` and the peel ended
- * at a literal ordinary command, so the inner command's own rule names what
- * runs.
- *
- * No effect proof and no redirect refusal apply: unlike the core-reader clause
- * this classifies nothing and inherits a verdict, so a redirect destination is
- * gated by the path surfaces exactly as for the bare command. Only the two
- * ways the inherited verdict could name the wrong command are refused — an
- * inline-shell payload (an unparsed program) and an inner head that is not a
- * literal command name.
- */
-function declaredInheritanceApplies(
-  words: readonly CommandWord[],
-  inner: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
-): boolean {
-  const name = wrapperName(words);
-  const declared =
-    name === undefined ? undefined : declaredWrapper(name, vocabulary);
-  return (
-    declared?.floor === "inherit" &&
-    classifyWrapperWords(inner, vocabulary) === undefined &&
-    isLiteralCommandName(inner.at(0)?.text ?? "")
-  );
-}
-/**
  * True when every peeled layer only changes *how* the inner command runs, and
  * that command is a literal name the gate can resolve by its own rule.
  *
@@ -357,9 +381,8 @@ function declaredInheritanceApplies(
 function onlyModifiesExecution(
   peeled: readonly (readonly CommandWord[])[],
   inner: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
 ): boolean {
-  return peeled.every(isAdmittedModifierLayer) && reachedLiteralCommand(inner, vocabulary);
+  return peeled.every(isAdmittedModifierLayer) && reachedLiteralCommand(inner);
 }
 
 /**
@@ -367,12 +390,9 @@ function onlyModifiesExecution(
  * a wrapper it could not see past, and not shell syntax standing where the
  * command name should be.
  */
-function reachedLiteralCommand(
-  inner: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
-): boolean {
+function reachedLiteralCommand(inner: readonly CommandWord[]): boolean {
   return (
-    classifyWrapperWords(inner, vocabulary) === undefined &&
+    classifyWrapperWords(inner) === undefined &&
     isLiteralCommandName(inner.at(0)?.text ?? "")
   );
 }
@@ -530,7 +550,14 @@ function literalWordsOf(tokens: readonly string[]): CommandWord[] {
  * `sh -c '…'` would come to stand for the whole payload (#803).
  */
 type UnwrapResult =
-  | { readonly kind: "opaque"; readonly payload: string | null }
+  | {
+      readonly kind: "opaque";
+      readonly payload: string | null;
+      /** The layers peeled before the payload's shell, as for a peel. */
+      readonly peeled: readonly (readonly CommandWord[])[];
+      /** As for a peel. */
+      readonly runsInAnotherDirectory: boolean;
+    }
   | {
       readonly kind: "peeled";
       readonly text: string;
@@ -540,6 +567,12 @@ type UnwrapResult =
        * its options, and any leading operand. Empty when none came off.
        */
       readonly peeled: readonly (readonly CommandWord[])[];
+      /**
+       * True when a peeled layer runs its command in another directory
+       * ({@link movesWorkingDirectory}), decided while the words after each
+       * layer's terminator are still in hand.
+       */
+      readonly runsInAnotherDirectory: boolean;
     };
 
 /**
@@ -557,35 +590,54 @@ type UnwrapResult =
 function unwrapIndirection(
   words: readonly CommandWord[],
   unitText: string,
-  vocabulary?: WrapperVocabulary,
 ): UnwrapResult {
   let text = unitText;
   let current = words;
   const peeled: (readonly CommandWord[])[] = [];
+  let runsInAnotherDirectory = false;
 
   for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth++) {
-    const kind = classifyWrapperWords(current, vocabulary);
+    const kind = classifyWrapperWords(current);
     if (kind === undefined) break;
 
     if (kind === "opaque-payload") {
       // The payload is an inner *program*, not a slice of this command line, so
       // it is unquoted and terminal — unwrapping it further would need a parse.
-      return { kind: "opaque", payload: opaquePayload(current) };
+      return {
+        kind: "opaque",
+        payload: opaquePayload(current),
+        peeled,
+        runsInAnotherDirectory,
+      };
     }
 
-    const start = innerCommandIndex(current, vocabulary);
+    const start = innerCommandIndex(current);
     if (start === -1 || start >= current.length) break;
     const end = execTerminatorIndex(current, start);
+    const layer = current.slice(0, start);
+    runsInAnotherDirectory ||= movesWorkingDirectory(
+      layer,
+      current.slice(end + 1),
+    );
     text = sliceWords(text, current, start, end).trimEnd();
-    peeled.push(current.slice(0, start));
+    peeled.push(layer);
     current = rebase(current, start, end);
   }
 
-  return { kind: "peeled", text, words: current, peeled };
+  return {
+    kind: "peeled",
+    text,
+    words: current,
+    peeled,
+    runsInAnotherDirectory,
+  };
 }
 
-/** How many wrapper layers to unwrap before giving up. */
-const MAX_UNWRAP_DEPTH = 4;
+/**
+ * How many wrapper layers to unwrap before giving up; the enumerator bounds its
+ * nested executed-command re-parses by the same count.
+ */
+export const MAX_UNWRAP_DEPTH = 4;
 
 /**
  * The extracted text, or `null` when it establishes nothing new — it is absent
@@ -629,23 +681,17 @@ function unquote(text: string): string {
  * `-1` for any option its grammar refuses; every other wrapper is read by the
  * per-wrapper tables.
  */
-function innerCommandIndex(
-  words: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
-): number {
+function innerCommandIndex(words: readonly CommandWord[]): number {
   const name = wrapperName(words);
   if (name === undefined) return -1;
 
   const argTexts = words.slice(1).map((word) => word.text);
-  const execFlag = execFlagIndex(name, argTexts, vocabulary);
+  const execFlag = execFlagIndex(name, argTexts);
   if (execFlag !== -1) return execFlag + 2;
 
-  const declared = declaredWrapper(name, vocabulary);
-  const declaredArity =
-    declared !== undefined && !isBuiltinWrapperName(name) ? declared : undefined;
   const grammar = GETOPT_GRAMMARS.get(name);
   return grammar === undefined
-    ? tableInnerIndex(words, name, declaredArity)
+    ? tableInnerIndex(words, name)
     : getoptInnerIndex(words, grammar);
 }
 
@@ -762,22 +808,11 @@ function resolveLongOption(
 /**
  * {@link innerCommandIndex} for a wrapper described by the per-wrapper tables:
  * its value-taking options ({@link VALUE_TAKING_FLAGS}) and whether it takes a
- * leading operand ({@link LEADING_OPERAND_WRAPPERS}), or — for a wrapper the
- * package does not know — the arity its declaration gave it.
+ * leading operand ({@link LEADING_OPERAND_WRAPPERS}).
  */
-function tableInnerIndex(
-  words: readonly CommandWord[],
-  name: string,
-  declared?: WrapperDeclaration,
-): number {
-  const valueTaking =
-    declared === undefined
-      ? (VALUE_TAKING_FLAGS.get(name) ?? EMPTY_FLAGS)
-      : new Set(declared.valueTakingOptions ?? []);
-  let operandPending =
-    declared === undefined
-      ? LEADING_OPERAND_WRAPPERS.has(name)
-      : declared.leadingOperand === true;
+function tableInnerIndex(words: readonly CommandWord[], name: string): number {
+  const valueTaking = VALUE_TAKING_FLAGS.get(name) ?? EMPTY_FLAGS;
+  let operandPending = LEADING_OPERAND_WRAPPERS.has(name);
   let index = 1;
 
   while (index < words.length) {
@@ -808,11 +843,21 @@ function tableInnerIndex(
 /**
  * Index of an exec wrapper's `;`/`+` terminator, or `words.length` — the
  * terminator belongs to `find`, not to the command it runs.
+ *
+ * Only a layer whose own exec flag hands it the command has one: any other
+ * wrapper runs every word after its command, so a `\;` there is the command's
+ * argument (`time rm x \; /etc/passwd`), or the terminator of an exec layer
+ * nested inside it, whose trailing words that layer reads itself.
  */
 function execTerminatorIndex(
   words: readonly CommandWord[],
   start: number,
 ): number {
+  const name = wrapperName(words);
+  const args = words.slice(1).map((word) => word.text);
+  if (name === undefined || execFlagIndex(name, args) === -1) {
+    return words.length;
+  }
   const terminator = words.findIndex(
     (word, index) =>
       index >= start && EXEC_TERMINATORS.has(word.text.replace(/^\\/, "")),
@@ -907,20 +952,23 @@ const EXEC_CONDITIONAL_WRAPPERS = new Map<string, ReadonlySet<string>>([
 ]);
 
 /**
- * True for a command name in one of the audited vocabulary tables.
- *
- * A config declaration may change a built-in wrapper's floor, but not its
- * option arity: the audited table is what `sudo -e` (#1042) and `time --out`
- * (#1057) got wrong, and a second, user-supplied table would multiply that
- * class of bypass. The config schema refuses the arity fields on these names.
+ * The exec flags of {@link EXEC_CONDITIONAL_WRAPPERS} that run the command in
+ * each result's directory rather than the search's (`find -execdir`/`-okdir`);
+ * `fd -x` runs it where `fd` runs.
  */
-export function isBuiltinWrapperName(name: string): boolean {
-  return (
-    SHELL_WRAPPER_NAMES.has(name) ||
-    INDIRECTION_WRAPPER_NAMES.has(name) ||
-    EXEC_CONDITIONAL_WRAPPERS.has(name)
-  );
-}
+const DIRECTORY_CHANGING_EXEC_FLAGS = new Map<string, ReadonlySet<string>>([
+  ["find", new Set(["-execdir", "-okdir"])],
+]);
+
+/**
+ * Options that move an exec-conditional wrapper itself into another directory
+ * before it runs anything, so the command it runs runs there too: `fd -C
+ * <dir>` / `--base-directory <dir>`, verified against fd 10.5.2.
+ */
+const BASE_DIRECTORY_OPTIONS = new Map<
+  string,
+  { readonly short: string; readonly long: string }
+>([["fd", { short: "C", long: "--base-directory" }]]);
 
 /**
  * Curated per-wrapper options that consume the following word, so skipping a
@@ -1318,29 +1366,6 @@ function wrapperName(words: readonly CommandWord[]): string | undefined {
   return words.length === 0 ? undefined : basename(words[0].text);
 }
 
-/** The config declaration for a command name, when one exists. */
-function declaredWrapper(
-  name: string,
-  vocabulary?: WrapperVocabulary,
-): WrapperDeclaration | undefined {
-  return vocabulary?.[name];
-}
-
-/**
- * True when config declared this unit's wrapper `floor: "inherit"`, so the gate
- * may let the subcommand's own rule decide. The parse-time half of the
- * question, beside the resolution-time precedence in `resolveWrapperUnit`.
- */
-export function wrapperInheritsFloor(
-  words: readonly CommandWord[],
-  vocabulary?: WrapperVocabulary,
-): boolean {
-  const name = wrapperName(words);
-  return (
-    name !== undefined && declaredWrapper(name, vocabulary)?.floor === "inherit"
-  );
-}
-
 /**
  * True when an argument list has a short-flag cluster containing `c` before any
  * `--` end-of-options marker (`-c`, `-ec`, `-xc`) — the inline-shell payload
@@ -1362,16 +1387,8 @@ function shortFlagCIndex(args: readonly string[]): number {
 }
 
 /** Index within `args` of a matched per-result exec flag, or `-1`. */
-function execFlagIndex(
-  commandName: string,
-  args: readonly string[],
-  vocabulary?: WrapperVocabulary,
-): number {
-  const declared = declaredWrapper(commandName, vocabulary);
-  const execFlags =
-    declared?.kind === "exec" && !isBuiltinWrapperName(commandName)
-      ? new Set(declared.execFlags ?? [])
-      : EXEC_CONDITIONAL_WRAPPERS.get(commandName);
+function execFlagIndex(commandName: string, args: readonly string[]): number {
+  const execFlags = EXEC_CONDITIONAL_WRAPPERS.get(commandName);
   if (!execFlags) return -1;
   return args.findIndex((arg) => execFlags.has(arg));
 }

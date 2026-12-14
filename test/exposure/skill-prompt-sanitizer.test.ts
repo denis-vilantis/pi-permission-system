@@ -47,7 +47,12 @@ function makeManager(
       (_surface: string, input: unknown): PermissionCheckResult => {
         const name = (input as { name?: string }).name ?? "";
         const state = overrides[name] ?? defaultState;
-        return { toolName: "skill", state, source: "tool", origin: "builtin" };
+        return {
+          toolName: "skill",
+          state,
+          source: "tool",
+          origin: { layer: "default" },
+        };
       },
     ),
   };
@@ -111,6 +116,49 @@ describe("visibleSkillPromptEntries", () => {
       ["alpha", "allow"],
       ["beta", "ask"],
     ]);
+  });
+
+  test("carries the origin of the rule each skill resolved to", () => {
+    const input = availableSkillsSection("alpha", "beta");
+    const manager: SkillPermissionChecker = {
+      checkPermission: (_surface, input) => ({
+        toolName: "skill",
+        state: "allow",
+        source: "skill",
+        origin:
+          (input as { name: string }).name === "beta"
+            ? ({
+                layer: "config",
+                scope: "project",
+                file: "/project.json",
+              } as const)
+            : ({
+                layer: "config",
+                scope: "global",
+                file: "/global.json",
+              } as const),
+      }),
+    };
+    const entries = visibleSkillPromptEntries(input, manager, null, normalizer);
+    expect(entries.map((e) => [e.name, e.origin])).toEqual([
+      ["alpha", { layer: "config", scope: "global", file: "/global.json" }],
+      ["beta", { layer: "config", scope: "project", file: "/project.json" }],
+    ]);
+  });
+
+  test("carries the floor that rewrote the rule a skill resolved to", () => {
+    const input = availableSkillsSection("alpha");
+    const manager: SkillPermissionChecker = {
+      checkPermission: () => ({
+        toolName: "skill",
+        state: "ask",
+        source: "skill",
+        origin: { layer: "config", scope: "global", file: "/global.json" },
+        ruleFloor: "fail-closed",
+      }),
+    };
+    const entries = visibleSkillPromptEntries(input, manager, null, normalizer);
+    expect(entries.map((e) => e.ruleFloor)).toEqual(["fail-closed"]);
   });
 
   test("classifies every catalogue in the prompt", () => {
@@ -208,6 +256,11 @@ describe("findSkillPathMatch", () => {
       description: "desc",
       location: "/skills/librarian/SKILL.md",
       state: "allow" as const,
+      origin: {
+        layer: "config",
+        scope: "global",
+        file: "/global.json",
+      } as const,
       normalizedLocation: "/skills/librarian/SKILL.md",
       normalizedBaseDir: "/skills/librarian",
     },
@@ -216,6 +269,11 @@ describe("findSkillPathMatch", () => {
       description: "desc",
       location: "/skills/ask-user/SKILL.md",
       state: "allow" as const,
+      origin: {
+        layer: "config",
+        scope: "global",
+        file: "/global.json",
+      } as const,
       normalizedLocation: "/skills/ask-user/SKILL.md",
       normalizedBaseDir: "/skills/ask-user",
     },
@@ -275,6 +333,11 @@ describe("findSkillPathMatch", () => {
         description: "desc",
         location: "/skills/parent/SKILL.md",
         state: "allow" as const,
+        origin: {
+          layer: "config",
+          scope: "global",
+          file: "/global.json",
+        } as const,
         normalizedLocation: "/skills/parent/SKILL.md",
         normalizedBaseDir: "/skills/parent",
       },
@@ -283,6 +346,11 @@ describe("findSkillPathMatch", () => {
         description: "desc",
         location: "/skills/parent/child/SKILL.md",
         state: "allow" as const,
+        origin: {
+          layer: "config",
+          scope: "global",
+          file: "/global.json",
+        } as const,
         normalizedLocation: "/skills/parent/child/SKILL.md",
         normalizedBaseDir: "/skills/parent/child",
       },

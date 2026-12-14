@@ -11,6 +11,7 @@ import { PathNormalizer } from "#src/path/path-normalizer";
 import type { InfrastructureReadScope } from "#src/path/pi-infrastructure-read";
 
 import {
+  makeDenyCoverage,
   makeGateInputs,
   makeGateRunner,
   makeResolver,
@@ -31,9 +32,11 @@ vi.mock("#src/access-intent/bash/program", () => ({
 
 // Mock node:fs so realpathSync (used by canonicalizePath) is controllable for
 // the per-tool symlink-resolution test. Default implementation is identity.
-const realpathSync = vi.hoisted(() =>
-  vi.fn<(path: string) => string>((p) => p),
-);
+const realpathSync = vi.hoisted(() => {
+  const fn = vi.fn<(path: string) => string>((p) => p);
+  // `native` is the same spy, so the POSIX canonicalizer is controlled too.
+  return Object.assign(fn, { native: fn });
+});
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return {
@@ -455,9 +458,9 @@ describe("ToolCallGatePipeline", () => {
     });
   });
 
-  // ── customExtractors threading (#352) ────────────────────────────────────
+  // ── extractors option threading (#352) ───────────────────────────────────
 
-  describe("evaluate — customExtractors threading (#352)", () => {
+  describe("evaluate — extractors option threading (#352)", () => {
     const extractors = {
       resolve: (name: string) =>
         name === "ffgrep"
@@ -475,12 +478,9 @@ describe("ToolCallGatePipeline", () => {
       const resolver = makeSurfaceDenyingResolver("path");
       const inputs = makeGateInputs();
       const { runner } = makeGateRunner();
-      const pipeline = new ToolCallGatePipeline(
-        resolver,
-        inputs,
-        undefined,
+      const pipeline = new ToolCallGatePipeline(resolver, inputs, {
         extractors,
-      );
+      });
 
       const result = await pipeline.evaluate(
         makeTcc({
@@ -569,6 +569,54 @@ describe("ToolCallGatePipeline", () => {
       );
 
       expect(result).toMatchObject({ action: "block" });
+    });
+  });
+
+  // ── deny-aware path suggestions ─────────────────────────────────────────────
+
+  describe("evaluate — deny coverage reaches the path suggestions", () => {
+    it("narrows the path gate's and the per-tool gate's grants to the exact path", async () => {
+      const resolver = makeResolver(
+        makeCheckResult({ state: "ask", matchedPattern: "*" }),
+      );
+      const denyCoverage = makeDenyCoverage({
+        path_write: { "/test/cwd/src/*": ["/test/cwd/src/secrets/*"] },
+        write: { "/test/cwd/src/*": ["/test/cwd/src/secrets/*"] },
+      });
+      const { runner } = makeGateRunner();
+      const run = vi
+        .spyOn(runner, "run")
+        .mockResolvedValue({ action: "allow" });
+      const pipeline = new ToolCallGatePipeline(resolver, makeGateInputs(), {
+        denyCoverage,
+      });
+
+      await pipeline.evaluate(
+        makeTcc({
+          toolName: "write",
+          agentName: "ops",
+          input: { path: "/test/cwd/src/a.ts", content: "x" },
+        }),
+        runner,
+      );
+
+      const descriptors = run.mock.calls
+        .map(([gate]) => gate)
+        .filter(isGateDescriptor);
+      expect(
+        descriptors.map((desc) => desc.sessionApproval?.grants),
+      ).toStrictEqual([
+        [{ surface: "path_write", pattern: "/test/cwd/src/a.ts" }],
+        [{ surface: "write", pattern: "/test/cwd/src/a.ts" }],
+      ]);
+      expect(descriptors[1]?.promptDetails.sessionLabel).toBe(
+        'Yes, allow write "/test/cwd/src/a.ts" for this session (config denies "/test/cwd/src/secrets/*")',
+      );
+      expect(denyCoverage.denyPatternsCoveredBy).toHaveBeenCalledWith(
+        "path_write",
+        ["/test/cwd/src/*", "src/*"],
+        "ops",
+      );
     });
   });
 });

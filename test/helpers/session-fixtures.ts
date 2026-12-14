@@ -37,8 +37,6 @@ export function makePaths(
   overrides: Partial<ExtensionPaths> = {},
 ): ExtensionPaths {
   return {
-    agentDir: "/test/agent",
-    sessionsDir: "/test/agent/sessions",
     subagentSessionsDir: "/test/agent/subagent-sessions",
     forwardingDir: "/test/agent/sessions/permission-forwarding",
     globalLogsDir: "/test/agent/logs",
@@ -109,7 +107,7 @@ export function makeFakePermissionManager() {
         state: "allow",
         toolName: "read",
         source: "tool",
-        origin: "builtin",
+        origin: { layer: "default" },
       }),
     getToolPermission: vi
       .fn<(toolName: string, agentName?: string) => PermissionState>()
@@ -117,6 +115,13 @@ export function makeFakePermissionManager() {
     isToolFullyDenied: vi
       .fn<(toolName: string, agentName?: string) => boolean>()
       .mockReturnValue(false),
+    denyPatternsCoveredBy: vi.fn(
+      (
+        _surface: string,
+        _spellings: readonly string[],
+        _agentName?: string,
+      ): string[] => [],
+    ),
     getPolicyIssues: vi.fn((): string[] => []),
   };
 }

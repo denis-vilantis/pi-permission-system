@@ -1,4 +1,6 @@
-import { describe, expect, test } from "vitest";
+import { homedir } from "node:os";
+import { beforeAll, describe, expect, test } from "vitest";
+import { warmBashParser } from "#src/access-intent/bash/parser";
 import type { ForwardedAccessIntent } from "#src/authority/permission-forwarding";
 import { PermissionResolver } from "#src/policy/permission-resolver";
 import { ResolverServingPolicy } from "#src/policy/serving-policy";
@@ -6,10 +8,13 @@ import { SessionApproval } from "#src/session/session-approval";
 import { SessionRules } from "#src/session/session-rules";
 import type { PermissionCheckResult, PermissionState } from "#src/types";
 import { makeForwardedAccessIntent } from "#test/helpers/forwarding-fixtures";
+import { decideBashChain } from "#test/helpers/gate-fixtures";
 import {
-  createInMemoryManager,
+  createInMemoryGlobalManager,
   createManagerWithConfig,
 } from "#test/helpers/manager-harness";
+
+const WRAPPER = "<indirection-bash-wrapper>";
 
 describe("ResolverServingPolicy over real recorded authority", () => {
   // The serving composition index.ts constructs, over a filesystem-backed
@@ -24,7 +29,6 @@ describe("ResolverServingPolicy over real recorded authority", () => {
     const { manager, cleanup } = createManagerWithConfig(permission);
     const policy = new ResolverServingPolicy(
       new PermissionResolver(manager, new SessionRules()),
-      () => false,
     );
     return { resolve: (intent) => policy.resolve(intent), cleanup };
   }
@@ -148,8 +152,6 @@ describe("ResolverServingPolicy over real recorded authority", () => {
 });
 
 describe("ResolverServingPolicy honors the floor the child raised", () => {
-  const WRAPPER = "<indirection-bash-wrapper>";
-
   const flooredIntent = makeForwardedAccessIntent({
     surface: "bash",
     matchValues: ["sudo rm x"],
@@ -160,6 +162,20 @@ describe("ResolverServingPolicy honors the floor the child raised", () => {
     const result = servingPolicyOver({ "*": "allow" }).resolve(flooredIntent);
     expect(result.state).toBe("ask");
     expect(result.matchedPattern).toBe(WRAPPER);
+    expect(result.floor).toBe(WRAPPER);
+  });
+
+  test("clamps an asking unit's allow to an ask naming that unit's floor", () => {
+    const result = servingPolicyOver({ "*": "allow" }).resolve(
+      unitsIntent({
+        command: "sudo rm x",
+        matchedPattern: "*",
+        floor: WRAPPER,
+      }),
+    );
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe(WRAPPER);
+    expect(result.floor).toBe(WRAPPER);
   });
 
   test("answers the same intent from the allow rule when no floor was raised", () => {
@@ -182,12 +198,14 @@ describe("ResolverServingPolicy honors the floor the child raised", () => {
     const result = servingPolicyOver({ "*": "ask" }).resolve(flooredIntent);
     expect(result.state).toBe("ask");
     expect(result.matchedPattern).toBe("*");
+    expect(result.floor).toBeUndefined();
   });
 
   test("approves a command the serving session already granted", () => {
     const sessionRules = new SessionRules();
     sessionRules.recordSessionApproval(
       SessionApproval.single("bash", "sudo rm x"),
+      "prompt",
     );
     const result = servingPolicyOver(
       { "*": "allow" },
@@ -197,25 +215,27 @@ describe("ResolverServingPolicy honors the floor the child raised", () => {
     expect(result.source).toBe("session");
   });
 
-  test("approves under the serving node's yolo, naming the floor and yolo", () => {
-    const result = servingPolicyOver({ "*": "allow" }, { yolo: true }).resolve(
-      flooredIntent,
+  test("does not let a whole-session grant override the serving node's config deny", () => {
+    const sessionRules = new SessionRules();
+    sessionRules.recordSessionApproval(
+      SessionApproval.single("bash", "systemctl restart *"),
+      "serving",
     );
-    expect(result.state).toBe("allow");
-    expect(result.origin).toBe("yolo");
-    expect(result.matchedPattern).toBe(WRAPPER);
+    const result = servingPolicyOver(
+      { "*": "ask", "systemctl restart trader": "deny" },
+      { sessionRules },
+    ).resolve(
+      makeForwardedAccessIntent({
+        surface: "bash",
+        matchValues: ["systemctl restart trader"],
+      }),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("systemctl restart trader");
   });
 });
 
 describe("ResolverServingPolicy judges every unit the child left asking", () => {
-  const WRAPPER = "<indirection-bash-wrapper>";
-
-  function sessionGranting(pattern: string): SessionRules {
-    const sessionRules = new SessionRules();
-    sessionRules.recordSessionApproval(SessionApproval.single("bash", pattern));
-    return sessionRules;
-  }
-
   const chainIntent = makeForwardedAccessIntent({
     surface: "bash",
     matchValues: ["ls"],
@@ -282,21 +302,6 @@ describe("ResolverServingPolicy judges every unit the child left asking", () => 
     expect(result.state).toBe("allow");
   });
 
-  test("approves a floored unit under the serving node's yolo", () => {
-    const result = servingPolicyOver({ "*": "allow" }, { yolo: true }).resolve(
-      makeForwardedAccessIntent({
-        surface: "bash",
-        matchValues: ["ls"],
-        floor: WRAPPER,
-        askingUnits: [
-          { command: "ls" },
-          { command: "sudo rm y", floor: WRAPPER },
-        ],
-      }),
-    );
-    expect(result.state).toBe("allow");
-  });
-
   test("judges the single value alone when the request carries no units", () => {
     const { askingUnits: _askingUnits, ...singleValue } = chainIntent;
     const result = servingPolicyOver({ "*": "ask", "ls*": "allow" }).resolve(
@@ -307,15 +312,279 @@ describe("ResolverServingPolicy judges every unit the child left asking", () => 
   });
 });
 
+describe("ResolverServingPolicy matches each unit in the spellings the child fixed", () => {
+  // A home no host has, so a match proves the spelling was used as the child
+  // fixed it rather than recomputed on this node.
+  const spelledTool = {
+    command: "~/bin/tool",
+    spellings: ["/child-home/bin/tool"],
+  };
+  const homeDeny: Record<string, PermissionState> = {
+    "*": "allow",
+    "/child-home/bin/*": "deny",
+  };
+
+  test("denies a unit a deny reaches only through its spelling", () => {
+    const result = servingPolicyOver(homeDeny).resolve(
+      unitsIntent(spelledTool),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("/child-home/bin/*");
+  });
+
+  test("answers the same unit as typed when the child sent no spellings", () => {
+    const result = servingPolicyOver(homeDeny).resolve(
+      unitsIntent({ command: "~/bin/tool" }),
+    );
+    expect(result.state).toBe("allow");
+    expect(result.matchedPattern).toBe("*");
+  });
+
+  test("denies a relative argument a rule names in its absolute spelling", () => {
+    const result = servingPolicyOver({
+      "*": "allow",
+      "rm /tmp/builds/*": "deny",
+    }).resolve(
+      unitsIntent({ command: "rm builds/x", spellings: ["rm /tmp/builds/x"] }),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("rm /tmp/builds/*");
+  });
+
+  test("approves a unit a session grant written with ~ covers", () => {
+    const sessionRules = new SessionRules();
+    sessionRules.recordSessionApproval(
+      SessionApproval.single("bash", "~/bin/tool"),
+      "prompt",
+    );
+    const result = servingPolicyOver({ "*": "ask" }, { sessionRules }).resolve(
+      unitsIntent({
+        command: "~/bin/tool",
+        spellings: [`${homedir()}/bin/tool`],
+      }),
+    );
+    expect(result.state).toBe("allow");
+    expect(result.source).toBe("session");
+  });
+
+  test("still asks on a floored unit an allow reaches through its spelling", () => {
+    const result = servingPolicyOver({
+      "*": "ask",
+      "sudo /child-home/bin/*": "allow",
+    }).resolve(
+      unitsIntent({
+        command: "sudo ~/bin/x",
+        spellings: ["sudo /child-home/bin/x"],
+        floor: WRAPPER,
+      }),
+    );
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe(WRAPPER);
+  });
+
+  test("denies a chain whose spelled unit the parent denies", () => {
+    const result = servingPolicyOver(homeDeny).resolve(
+      unitsIntent({ command: "ls" }, spelledTool),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("/child-home/bin/*");
+  });
+});
+
+describe("ResolverServingPolicy denies a unit whose executed command its rules deny", () => {
+  /** `sudo rm x` as a child under `bash: {"*": "ask"}` forwards it. */
+  const sudoRm = {
+    command: "sudo rm x",
+    matchedPattern: "*",
+    executedCommands: [{ command: "rm x" }],
+  };
+
+  test.each<[string, Record<string, PermissionState>]>([
+    ["a permissive catch-all", { "*": "allow", "rm *": "deny" }],
+    ["an asking catch-all", { "*": "ask", "rm *": "deny" }],
+  ])("denies under %s, named on the unit", (_, bash) => {
+    const result = servingPolicyOver(bash).resolve(unitsIntent(sudoRm));
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("rm *");
+    expect(result.command).toBe("sudo rm x");
+  });
+
+  test("denies before the floor the child raised is honored", () => {
+    const result = servingPolicyOver({ "*": "allow", "rm *": "deny" }).resolve(
+      unitsIntent({ ...sudoRm, floor: WRAPPER }),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("rm *");
+  });
+
+  test("denies past the serving session's grant on the unit", () => {
+    const result = servingPolicyOver(
+      { "*": "ask", "rm *": "deny" },
+      { sessionRules: sessionGranting("sudo rm x") },
+    ).resolve(unitsIntent(sudoRm));
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("rm *");
+  });
+
+  test("reports the unit's own deny when its own rule denies too", () => {
+    const result = servingPolicyOver({
+      "*": "allow",
+      "sudo *": "deny",
+      "rm *": "deny",
+    }).resolve(unitsIntent(sudoRm));
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("sudo *");
+  });
+
+  test("denies through a command an executed command runs in turn", () => {
+    const result = servingPolicyOver({ "*": "allow", "rm *": "deny" }).resolve(
+      unitsIntent({
+        command: "bash -c 'sudo rm x'",
+        executedCommands: [
+          { command: "sudo rm x", executedCommands: [{ command: "rm x" }] },
+        ],
+      }),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("rm *");
+  });
+
+  test("matches an executed command in the spellings the child fixed", () => {
+    const result = servingPolicyOver({
+      "*": "allow",
+      "/child-home/bin/*": "deny",
+    }).resolve(
+      unitsIntent({
+        command: "sudo ~/bin/tool",
+        executedCommands: [
+          { command: "~/bin/tool", spellings: ["/child-home/bin/tool"] },
+        ],
+      }),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("/child-home/bin/*");
+  });
+
+  test("keeps the floor's ask when the parent only asks about the executed command", () => {
+    const result = servingPolicyOver({ "*": "allow", "rm *": "ask" }).resolve(
+      unitsIntent({ ...sudoRm, floor: WRAPPER }),
+    );
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe(WRAPPER);
+  });
+
+  test("denies a chain whose wrapper unit runs a denied command", () => {
+    const result = servingPolicyOver({ "*": "allow", "rm *": "deny" }).resolve(
+      unitsIntent({ command: "ls", matchedPattern: "*" }, sudoRm),
+    );
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("rm *");
+  });
+
+  test("answers a unit from an older child, which carries no executed commands, as before", () => {
+    const { executedCommands: _executedCommands, ...olderChild } = sudoRm;
+    const result = servingPolicyOver({ "*": "allow", "rm *": "deny" }).resolve(
+      unitsIntent(olderChild),
+    );
+    expect(result.state).toBe("allow");
+    expect(result.matchedPattern).toBe("*");
+  });
+});
+
+describe("a forwarded unit is floored as the serving node's own gate floors it", () => {
+  // The child's real gate under a catch-all ask forwards its asking units; the
+  // serving node's answer to them must be the answer its own gate gives the
+  // same command.
+  beforeAll(async () => {
+    await warmBashParser();
+  });
+
+  function servedFromChild(
+    command: string,
+    parent: Record<string, PermissionState>,
+  ): PermissionCheckResult {
+    const child = decideBashChain({ "*": "ask" }, command);
+    return servingPolicyOver(parent).resolve(
+      unitsIntent(...(child.askingUnits ?? [])),
+    );
+  }
+
+  const commands = [
+    "sudo rm x",
+    "xargs rm",
+    "bash -c 'git status'",
+    "eval ls",
+    "git commit -F - <<'MSG' 2>&1 | tail -4\nmsg\nMSG",
+    "cat <<EOF ; rm -rf /tmp/x\nb\nEOF",
+    "sudo ls",
+    "xargs grep -l foo",
+    "time rm x",
+    "env",
+    "ls",
+    "ls && sudo rm x",
+  ];
+  const parents: Record<string, PermissionState>[] = [
+    { "*": "allow" },
+    { "*": "ask" },
+    { "*": "allow", "sudo *": "deny" },
+  ];
+
+  test.each(
+    commands.flatMap((command) =>
+      parents.map((parent) => ({ command, parent })),
+    ),
+  )("$command under $parent", ({ command, parent }) => {
+    const own = decideBashChain(parent, command);
+    const served = servedFromChild(command, parent);
+    expect({
+      state: served.state,
+      matchedPattern: served.matchedPattern,
+    }).toStrictEqual({ state: own.state, matchedPattern: own.matchedPattern });
+  });
+
+  // An exempt wrapper's allow is handed to the command it runs, which the
+  // wire does not carry, so a serving `allow` stands where the serving node's
+  // own gate asks on the inner command's rule. Tracked as a residual of its own.
+  test.fails("time rm x under a parent that asks on rm", () => {
+    const parent: Record<string, PermissionState> = {
+      "*": "allow",
+      "rm *": "ask",
+    };
+    expect(servedFromChild("time rm x", parent).state).toBe(
+      decideBashChain(parent, "time rm x").state,
+    );
+  });
+});
+
+/** A forwarded bash intent whose value is its first asking unit. */
+function unitsIntent(
+  ...askingUnits: NonNullable<ForwardedAccessIntent["askingUnits"]>
+): ForwardedAccessIntent {
+  return makeForwardedAccessIntent({
+    surface: "bash",
+    matchValues: [askingUnits[0]?.command ?? ""],
+    askingUnits,
+  });
+}
+
+/** Serving session rules holding one `bash` grant for `pattern`. */
+function sessionGranting(pattern: string): SessionRules {
+  const sessionRules = new SessionRules();
+  sessionRules.recordSessionApproval(
+    SessionApproval.single("bash", pattern),
+    "prompt",
+  );
+  return sessionRules;
+}
+
 function servingPolicyOver(
   bash: Record<string, PermissionState>,
-  options: { yolo?: boolean; sessionRules?: SessionRules } = {},
+  options: { sessionRules?: SessionRules } = {},
 ): ResolverServingPolicy {
   return new ResolverServingPolicy(
     new PermissionResolver(
-      createInMemoryManager({ global: { permission: { bash } } }),
+      createInMemoryGlobalManager({ permission: { bash } }),
       options.sessionRules ?? new SessionRules(),
     ),
-    () => options.yolo ?? false,
   );
 }

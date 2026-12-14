@@ -10,6 +10,8 @@ import {
   ObservedAuthorizerRegistrar,
 } from "#src/authority/authorizer-registry";
 import { AuthorizerSelection } from "#src/authority/authorizer-selection";
+import { AutoApproval } from "#src/authority/auto-approval";
+import { registerAutoApproveCommand } from "#src/authority/auto-approve-command";
 import { ChildNodeAudit } from "#src/authority/child-node-audit";
 import { ForwardedRequestServer } from "#src/authority/forwarded-request-server";
 import {
@@ -32,12 +34,15 @@ import {
 import { SubagentDetection } from "#src/authority/subagent-detection";
 import { subscribeSubagentLifecycle } from "#src/authority/subagent-lifecycle-events";
 import { getSubagentSessionRegistry } from "#src/authority/subagent-registry";
+import { ConfigFileReader } from "#src/config/config-file-reader";
 import { ConfigIssueReporter } from "#src/config/config-issue-reporter";
 import { registerPermissionSystemCommand } from "#src/config/config-modal";
-import { getGlobalConfigPath } from "#src/config/config-paths";
+import {
+  getGlobalConfigPath,
+  getGlobalLocalConfigPath,
+} from "#src/config/config-paths";
 import { ConfigStore } from "#src/config/config-store";
 import { resolveDialogKeys } from "#src/config/dialog-keys";
-import { isYoloModeEnabled } from "#src/config/extension-config";
 import { computeExtensionPaths } from "#src/config/extension-paths";
 import { PolicyIssueReporter } from "#src/config/policy-issue-reporter";
 import { GateRunner } from "#src/handlers/gates/runner";
@@ -67,11 +72,20 @@ import {
 } from "./handlers";
 import { getPermissionsService, type PermissionsService } from "./service";
 
+/** The launch flag that turns auto-approve on: `pi --auto-approve`. */
+const AUTO_APPROVE_FLAG = "auto-approve";
+
 export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   const agentDir = getAgentDir();
   // getPackageDir() is Pi's own install dir; auto-allow it for read-only tools
   // so the agent can read Pi's bundled docs/examples regardless of layout.
-  const paths = computeExtensionPaths(agentDir, getPackageDir());
+  // PI_CODING_AGENT_SESSION_DIR relocates Pi's session store; the forwarding
+  // tree follows it (see ExtensionPathOptions.sessionDir for why only the
+  // inherited variable).
+  const paths = computeExtensionPaths(agentDir, {
+    piPackageDir: getPackageDir(),
+    sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR,
+  });
   // The single process.platform read for the whole extension, resolved once
   // into the path-language flavor that every consumer shares (the session's
   // PathNormalizer, rule evaluation, and subagent detection). Interior modules
@@ -107,16 +121,15 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   // eslint-disable-next-line prefer-const -- forward-declared let; `const` requires an initializer
   let session: PermissionSession;
 
-  // Declared after the `configStore` forward declaration so the reader can
-  // close over it; every call runs after configStore is assigned below. yolo is
-  // a composition-stage ask→allow rewrite (#526) that the gate runner extends
-  // to asks synthesized after resolution (#712), so both share this reader.
-  const isYoloEnabled = (): boolean => isYoloModeEnabled(configStore.current());
+  // One reader for the extension settings and the policy, so both derive from
+  // one parse of each config file. Built here, per factory run, so a session
+  // switch starts with an empty cache.
+  const configFiles = new ConfigFileReader();
 
   const permissionManager = new PermissionManager({
     agentDir,
     flavor: hostFlavor,
-    isYoloEnabled,
+    configFiles,
   });
 
   const logger = new PermissionSessionLogger({
@@ -127,6 +140,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
 
   configStore = new ConfigStore({
     agentDir,
+    configFiles,
     policyPaths: permissionManager,
     logger,
     coreCommandWords: PURE_READER_CORE,
@@ -139,6 +153,21 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   // than outliving it: the host holds a single inline dialog slot, and a second
   // presentation there strands the first ask's promise (#965).
   const askDialogQueue = new AskDialogQueue();
+
+  // `--auto-approve` sets auto-approve for this process only; a child process
+  // does not inherit it (ADR 0016 §5). Pi fills a flag's value after this
+  // factory returns, so the session start reads it, not this body.
+  pi.registerFlag(AUTO_APPROVE_FLAG, {
+    type: "boolean",
+    description:
+      "Auto-approve every ask the authorizer chain defers, in this session and for its subagents; a deny still denies",
+  });
+
+  // This session's auto-approve scopes, in memory only: built here so a
+  // session switch, which re-runs the factory, starts with none but the flag's.
+  const autoApproval = new AutoApproval(
+    () => pi.getFlag(AUTO_APPROVE_FLAG) === true,
+  );
 
   // The filesystem half of the serving announcement. `servingRegistry` reaches
   // an in-process child through `globalThis`; a child in its own process shares
@@ -187,6 +216,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     // operator once per name — the ask is decided without the judge they
     // asked for, and the review log alone never said so (#861).
     chainAudit: new AuthorizerChainAudit(logger),
+    autoApproval,
   });
 
   // Resolver composes the manager + session ruleset and owns the
@@ -200,7 +230,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   // composed ruleset, agent-scoped to the requester (§3) — the match values
   // are used as fixed by the child, never re-derived through this session's
   // PathNormalizer/cwd (#597).
-  const servingPolicy = new ResolverServingPolicy(resolver, isYoloEnabled);
+  const servingPolicy = new ResolverServingPolicy(resolver);
 
   // Constructed here rather than beside the gate runner below: the serving
   // side broadcasts its own decisions, so both readers share one reporter over
@@ -228,6 +258,9 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
       forwarder: requestServer,
       serving: composeServingAnnouncers(servingRegistry, servingHeartbeats),
       logger,
+      // A headless node serves its subagents while auto-approve answers their
+      // forwarded asks, so `pi -p --auto-approve` keeps working with subagents.
+      servesWithoutUI: () => autoApproval.answersForwardedAsks(),
     }),
     permissionManager,
     sessionRules,
@@ -245,14 +278,19 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
   // cannot, and it used to consume the warning by pretending it had (#933).
   configStore.refresh(undefined, false);
 
-  const configPath = getGlobalConfigPath(agentDir);
   registerPermissionSystemCommand(pi, {
     config: configStore,
-    configPath,
+    configPath: getGlobalConfigPath(agentDir),
+    localConfigPath: getGlobalLocalConfigPath(agentDir),
     getActiveAgentConfigRules: () =>
       permissionManager.getComposedConfigRules(
         session.lastKnownActiveAgentName ?? undefined,
       ),
+    autoApprove: autoApproval,
+  });
+  registerAutoApproveCommand(pi, {
+    approval: autoApproval,
+    role: authorizerSelection,
   });
 
   // Explicitly annotated to break a type-inference cycle: the selection's
@@ -327,6 +365,7 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     audit,
     configIssueReporter,
     askDialogQueue,
+    autoApproval,
   );
   const turnPrep = new SessionTurnPrep(
     session,
@@ -351,7 +390,6 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     sessionRules,
     authorizerSelection,
     reporter,
-    isYoloEnabled,
   );
   // This node's ancestors in the current process. The gates read their
   // fact-shaping registrations through the inheriting lookups below, so a
@@ -364,15 +402,17 @@ export default function piPermissionSystemExtension(pi: ExtensionAPI): void {
     subagentRegistry,
     getPermissionsService,
   );
-  const toolCallGatePipeline = new ToolCallGatePipeline(
-    resolver,
-    session,
-    new InheritingToolInputFormatterLookup(formatterRegistry, ancestorNodes),
-    new InheritingToolAccessExtractorLookup(
+  const toolCallGatePipeline = new ToolCallGatePipeline(resolver, session, {
+    formatters: new InheritingToolInputFormatterLookup(
+      formatterRegistry,
+      ancestorNodes,
+    ),
+    extractors: new InheritingToolAccessExtractorLookup(
       accessExtractorRegistry,
       ancestorNodes,
     ),
-  );
+    denyCoverage: resolver,
+  });
   const skillInputGatePipeline = new SkillInputGatePipeline(resolver);
   const gates = new PermissionGateHandler(
     session,
