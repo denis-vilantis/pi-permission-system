@@ -609,6 +609,18 @@ A leading environment-variable assignment prefix is stripped before matching, so
 So `AWS_PROFILE=prod aws ec2 …` is matched as `aws ec2 …` — a `aws *` rule applies even though the invocation begins with `AWS_PROFILE=`.
 Prefixes like `PGPASSWORD=` and `KUBECONFIG=` are handled the same way.
 
+A statement that runs no command of its own — an assignment (`FOO=bar`), a declaration (`export A=b`, `declare n=1`), or `unset X` — does not take the catch-all's `ask`.
+The `ask` is lifted when the only rule that matched the statement's text is `*` or the universal default, so a policy of specific allows does not prompt for shell-state statements; the commands such a statement hosts (`local x=$(cmd)`) keep deciding on their own rules.
+An explicit pattern on the statement's text still decides — write `"export PATH=*": "ask"` to gate one — and `"*": "deny"` still denies it.
+When every unit of a call is such a statement, the call is allowed and the review log records `matchedPattern: "runs-nothing"`.
+Relief is withheld from a statement whose value the shell could evaluate as arithmetic, and from one under a parse failure.
+
+Arithmetic evaluation re-parses its operand as shell, so a unit holding arithmetic asks even under an allow.
+That covers `$((x))`, `((x))`, `for (( … ))`, `let`, a declaration the integer attribute could reach (`declare -i n`, and a quoted or computed flag), and `unset` of anything but a plain name; those forms are arithmetic by construction and are floored whatever their operands.
+It also covers an arithmetic `[[ … ]]` comparison (`-eq`, `-ne`, `-lt`, `-le`, `-gt`, `-ge`), a substring expansion with a computed offset (`${PATH:x}`), an array subscript that is not a literal index or the `@`/`*` slice (`${a[x]}`, `a[$i]=1`), an indirect expansion `${!x}` (but not the listings `${!x[@]}`, `${!x*}`, `${!x@}`), a nameref declaration (`declare -n r`, `local -n r`), and arithmetic in a redirect destination (`echo hi > $((x))`) or a herestring.
+A literal form (`echo $((1 + 2))`, `${PATH:5}`, `${arr[@]}`) is not affected, and the prompt names the reason as `<computed-arithmetic>`.
+The suggestion for such an ask is the exact command (`echo $((x))`, not `echo *`), so approving it grants only that text; the review log then records the later call as a session allow rather than as the floored ask.
+
 A pattern ending with `*` (space + wildcard) also matches the bare command without arguments.
 For example, `"git *"` matches both `"git status"` and bare `"git"`.
 Place a more specific pattern *after* it to carve out exceptions — the later matching rule wins.

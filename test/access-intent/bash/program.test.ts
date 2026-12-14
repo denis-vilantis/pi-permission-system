@@ -806,7 +806,7 @@ describe("BashProgram", () => {
           normalizer,
         );
         expect(program.commands()).toEqual([
-          { text: "HOME=-delete" },
+          { text: "HOME=-delete", runsNothing: true },
           {
             text: 'xargs find "$HOME"',
             wrapperKind: "indirection",
@@ -965,36 +965,58 @@ describe("BashProgram", () => {
     });
 
     describe("commands hosted by a declaration, test, or assignment (#742)", () => {
+      // A declaration, assignment, or `unset` runs no command of its own: it
+      // settles shell state, so any execution it hosts is the unit that gates.
       it.each([
         ["local x=$(rm y)", "rm y"],
         ["export X=$(rm x)", "rm x"],
         ["declare x=$(rm y)", "rm y"],
         ["readonly Y=$(rm z)", "rm z"],
         ["typeset q=$(rm w)", "rm w"],
-        ["[[ $(rm x) ]]", "rm x"],
-        ["[ $(rm x) ]", "rm x"],
-        ["unset $(rm x)", "rm x"],
         ["X=$(rm q)", "rm q"],
         ["X=`rm q`", "rm q"],
       ])("descends into %s", async (command, inner) => {
         const program = await BashProgram.parse(command, normalizer);
         expect(program.commands()).toEqual([
-          { text: command },
+          { text: command, runsNothing: true },
           { text: inner, context: "command_substitution" },
         ]);
       });
 
+      // A `[[ … ]]` test is not an inert statement: it evaluates arithmetic, so
+      // it keeps deciding on its own text.
+      it.each(["[[ $(rm x) ]]", "[ $(rm x) ]"])(
+        "descends into %s",
+        async (command) => {
+          const program = await BashProgram.parse(command, normalizer);
+          expect(program.commands()).toEqual([
+            { text: command },
+            { text: "rm x", context: "command_substitution" },
+          ]);
+        },
+      );
+
       it("descends into a process substitution hosted by a declaration", async () => {
         const program = await BashProgram.parse("local f=<(rm y)", normalizer);
         expect(program.commands()).toEqual([
-          { text: "local f=<(rm y)" },
+          { text: "local f=<(rm y)", runsNothing: true },
           { text: "rm y", context: "process_substitution" },
+        ]);
+      });
+
+      it("descends into a computed unset, which also evaluates its subscript", async () => {
+        const program = await BashProgram.parse("unset $(rm x)", normalizer);
+        expect(program.commands()).toEqual([
+          { text: "unset $(rm x)", runsNothing: true, arithmeticHost: true },
+          { text: "rm x", context: "command_substitution" },
         ]);
       });
 
       it("leaves a declaration hosting no execution alone", async () => {
         const program = await BashProgram.parse("local x=1", normalizer);
-        expect(program.commands()).toEqual([{ text: "local x=1" }]);
+        expect(program.commands()).toEqual([
+          { text: "local x=1", runsNothing: true },
+        ]);
       });
     });
 
@@ -1100,8 +1122,14 @@ describe("BashProgram", () => {
       ])("descends into %s", async (command, inner) => {
         const program = await BashProgram.parse(command, normalizer);
         expect(program.commands()).toEqual([
-          { text: command },
-          ...inner.map((text) => ({ text })),
+          // `(( … ))` clauses are arithmetic, so the loop unit carries the floor.
+          command.startsWith("for ((")
+            ? { text: command, arithmeticHost: true }
+            : { text: command },
+          // `i=0` is the loop's initializer, an assignment that runs nothing.
+          ...inner.map((text) =>
+            text === "i=0" ? { text, runsNothing: true } : { text },
+          ),
         ]);
       });
 
@@ -1396,7 +1424,9 @@ describe("BashProgram", () => {
 
     it("keeps a pure assignment with no command unchanged", async () => {
       const program = await BashProgram.parse("FOO=bar", normalizer);
-      expect(program.commands()).toEqual([{ text: "FOO=bar" }]);
+      expect(program.commands()).toEqual([
+        { text: "FOO=bar", runsNothing: true },
+      ]);
     });
 
     describe("opaque-payload wrappers", () => {

@@ -45,7 +45,7 @@ describe("BashProgram.parseSync commands", () => {
         },
       ]);
       expect(commandsOf('HOME=-delete; xargs find "$HOME"')).toEqual([
-        { text: "HOME=-delete" },
+        { text: "HOME=-delete", runsNothing: true },
         {
           text: 'xargs find "$HOME"',
           wrapperKind: "indirection",
@@ -137,7 +137,7 @@ describe("BashProgram.parseSync commands", () => {
 
       it("withholds the spelling once the program rebinds HOME", () => {
         expect(commandsOf("HOME=/tmp/evil; ~/bin/x")).toEqual([
-          { text: "HOME=/tmp/evil" },
+          { text: "HOME=/tmp/evil", runsNothing: true },
           { text: "~/bin/x" },
         ]);
       });

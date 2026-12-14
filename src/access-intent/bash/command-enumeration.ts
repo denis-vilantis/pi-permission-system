@@ -1,4 +1,5 @@
 import type { BashCommandContext, FloorExemption } from "#src/types";
+import { hostsComputedArithmetic } from "./arithmetic-host";
 import {
   commandWordNodes,
   EXECUTION_HOST_TYPES,
@@ -87,6 +88,36 @@ export interface BashCommand {
    */
   readonly salvaged?: true;
   /**
+   * Set when this unit is a statement the shell runs for its own side effect on
+   * the shell's state (`FOO=bar`, `export A=b`, `unset X`) and which hosts no
+   * command of its own. Executions it *does* host are separate units, so its
+   * own verdict carries nothing to approve.
+   *
+   * The gate drops such a unit from the fold when the only rule that matched its
+   * text is the bash catch-all (`*`) or the universal default — a catch-all
+   * names commands, and this unit is not one. An explicit pattern on its text
+   * (`"export PATH=*": "ask"`) still decides. Nothing is dropped from the unit
+   * list, so the empty-parse fail-closed base case is untouched.
+   *
+   * Relief is withheld from a unit carrying {@link arithmeticHost}, and from one
+   * under a parse failure or recovered from a salvaged region — those are never
+   * inert.
+   */
+  readonly runsNothing?: true;
+  /**
+   * Set when this unit's subtree holds arithmetic evaluation of a value the
+   * walk cannot see into (`$((x))`, `((x))`, `for (( … ))`, an arithmetic
+   * `[[ … ]]` operator, `let`, a declaration the integer attribute could
+   * reach, a computed substring offset or array subscript, `unset` of a
+   * computed name, arithmetic in a redirect destination). Arithmetic re-parses
+   * its operand as shell, so the unit is an execution host: its `allow` is
+   * floored to `ask` (`<computed-arithmetic>`), and a catch-all `ask` on it is
+   * rewritten to name the same reason instead of showing a bare `*`.
+   *
+   * The gate never relieves such a unit (`BashCommand.runsNothing`).
+   */
+  readonly arithmeticHost?: true;
+  /**
    * Other spellings of {@link text} the shell runs identically, matched with
    * it as aliases of one invocation. Absent when there are none.
    *
@@ -136,6 +167,12 @@ interface UnitScope {
    * resolve, so every unit beneath it is floored rather than trusted (#840).
    */
   readonly parseUnresolved: boolean;
+  /**
+   * True when the enclosing statement holds arithmetic evaluation of a value
+   * the walk cannot see into, so every unit it includes is floored rather than
+   * trusted (`redirected_statement`'s redirect is a sibling of its command).
+   */
+  readonly arithmeticHost?: true;
   /**
    * True when the walk started from a salvaged region rather than the primary
    * parse tree (#875). Relayed unchanged, including into nested executions:
@@ -282,6 +319,24 @@ const STATEMENT_TYPES = new Set([
   ...STATEMENT_GROUP_TYPES,
 ]);
 
+/**
+ * Statements the shell runs only for their side effect on its own state: an
+ * assignment, a declaration (`export A=b`, `declare -i n`), and `unset`.
+ *
+ * Each is emitted as a unit of its own so its text can still match an explicit
+ * rule, but none of them *is* a command: the gate may drop such a unit from the
+ * fold when the bash catch-all is all that matched it (`BashCommand.runsNothing`).
+ * Membership is not the same as being relieved — the gate withholds relief from a
+ * unit that hosts arithmetic, carries a parse failure, or came from salvage.
+ * `test_command` is deliberately absent: `[[ … ]]` is a command that evaluates
+ * its operands, so it keeps deciding on its own text.
+ */
+const RUNS_NOTHING_STATEMENT_TYPES = new Set([
+  "variable_assignment",
+  "declaration_command",
+  "unset_command",
+]);
+
 // ── Command enumeration ──────────────────────────────────────────────
 
 /**
@@ -403,7 +458,12 @@ function collectCommandsInto(
   }
 
   if (node.type === "redirected_statement") {
-    descendCommandChildren(node, redirectedScope(node, scope), out);
+    // The redirect is a sibling of the command, not a child of it, so a unit
+    // built from the command alone cannot see `> $((x))`.
+    const enclosing = hostsComputedArithmetic(node)
+      ? { ...scope, arithmeticHost: true as const }
+      : scope;
+    descendCommandChildren(node, redirectedScope(node, enclosing), out);
     return;
   }
 
@@ -415,7 +475,8 @@ function collectCommandsInto(
   }
 
   if (node.type === "subshell") {
-    out.push(makeUnit(node.text, scope)); // never-weaker whole emit
+    // Never-weaker whole emit.
+    out.push(makeUnit(node.text, scope, arithmeticFacts(node)));
     descendCommandChildren(node, { ...scope, context: "subshell" }, out);
     return;
   }
@@ -426,7 +487,8 @@ function collectCommandsInto(
   }
 
   if (COMPOUND_STATEMENT_TYPES.has(node.type)) {
-    out.push(makeUnit(node.text, scope)); // never-weaker whole emit
+    // Never-weaker whole emit.
+    out.push(makeUnit(node.text, scope, arithmeticFacts(node)));
     descendStatementChildren(node, scope, out);
     return;
   }
@@ -450,8 +512,28 @@ function collectCommandsInto(
   // A declaration, assignment, test, or `unset` still hosts executions that
   // really run (`local x=$(rm y)`, `[[ $(rm x) ]]`), so those are enumerated
   // in addition to the statement (#742).
-  out.push(makeUnit(node.text, scope));
+  out.push(makeUnit(node.text, scope, statementFacts(node)));
   collectHostedCommands(node, scope, out);
+}
+
+/**
+ * The facts an arithmetic expression in `node` establishes for its unit.
+ *
+ * A unit holding arithmetic evaluation of a computed value is an execution host
+ * the walk cannot see into, so its `allow` is floored later by the gate.
+ */
+function arithmeticFacts(node: TSNode): UnitFacts {
+  return hostsComputedArithmetic(node) ? { arithmeticHost: true } : {};
+}
+
+/**
+ * The facts a statement emitted whole carries: its arithmetic host, and whether
+ * it is a statement the shell runs only for its side effect on shell state.
+ */
+function statementFacts(node: TSNode): UnitFacts {
+  return RUNS_NOTHING_STATEMENT_TYPES.has(node.type)
+    ? { ...arithmeticFacts(node), runsNothing: true }
+    : arithmeticFacts(node);
 }
 
 /**
@@ -521,6 +603,8 @@ interface UnitFacts {
   readonly floorExemption?: FloorExemption;
   readonly wrapperFloor?: "inherit";
   readonly spellings?: readonly string[];
+  readonly runsNothing?: true;
+  readonly arithmeticHost?: true;
 }
 
 function makeUnit(
@@ -528,8 +612,15 @@ function makeUnit(
   scope: UnitScope,
   facts: UnitFacts = {},
 ): BashCommand {
-  const { wrapperKind, executedUnit, floorExemption, wrapperFloor, spellings } =
-    facts;
+  const {
+    wrapperKind,
+    executedUnit,
+    floorExemption,
+    wrapperFloor,
+    spellings,
+    runsNothing,
+    arithmeticHost,
+  } = facts;
   const scoped: BashCommand = scope.context
     ? { text, context: scope.context }
     : { text };
@@ -546,7 +637,12 @@ function makeUnit(
   const salvaged: BashCommand = scope.salvaged
     ? { ...marked, salvaged: true }
     : marked;
-  return spellings === undefined ? salvaged : { ...salvaged, spellings };
+  const inert: BashCommand = runsNothing ? { ...salvaged, runsNothing } : salvaged;
+  const host =
+    arithmeticHost === true || scope.arithmeticHost === true
+      ? { ...inert, arithmeticHost: true as const }
+      : inert;
+  return spellings === undefined ? host : { ...host, spellings };
 }
 
 /**
@@ -580,6 +676,7 @@ function makeCommandUnit(
       wrapperInheritsFloor(words, scope.wrappers)
         ? "inherit"
         : undefined,
+    arithmeticHost: hostsComputedArithmetic(node) ? true : undefined,
   });
 }
 

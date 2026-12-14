@@ -1685,6 +1685,232 @@ describe("resolveBashCommandCheck: a wrapper's session grant", () => {
   });
 });
 
+describe("resolveBashCommandCheck: a statement that runs no command", () => {
+  beforeAll(async () => {
+    await warmBashParser();
+  });
+
+  const policy: Record<string, PermissionState> = {
+    "*": "ask",
+    "git status": "allow",
+    "git push": "ask",
+  };
+
+  it.each([
+    "FOO=bar",
+    "FOO=/etc/shadow",
+    "export A=b",
+    "unset X",
+    "declare n=1",
+  ])("allows %s, which the catch-all alone matched", (command) => {
+    const result = decide(policy, command);
+    expect(result.state).toBe("allow");
+    expect(result.matchedPattern).toBe("runs-nothing");
+    expect(result.floor).toBeUndefined();
+  });
+
+  it("allows an assignment beside a command its own rule allows", () => {
+    const result = decide(policy, "X=1; git status");
+    expect(result.state).toBe("allow");
+    expect(result.matchedPattern).toBe("git status");
+  });
+
+  it("still asks for an assignment beside a command that asks", () => {
+    const result = decide(policy, "X=1; git push");
+    expect(result.state).toBe("ask");
+    expect(result.command).toBe("git push");
+    expect(result.matchedPattern).toBe("git push");
+    expect(result.askingUnits).toEqual([{ command: "git push" }]);
+  });
+
+  it("keeps the ask an explicit rule put on the statement", () => {
+    const result = decide(
+      { "*": "allow", "export PATH=*": "ask" },
+      "export PATH=/tmp/evil",
+    );
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("export PATH=*");
+  });
+
+  it("keeps a deny an explicit rule put on the statement", () => {
+    const result = decide({ "*": "allow", "FOO=*": "deny" }, "FOO=bar");
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("FOO=*");
+  });
+
+  /** Resolve one hand-built unit on a catch-all `ask` policy. */
+  function decideUnit(unit: BashCommand) {
+    const resolver = makeResolver(bashResult("ask", unit.text, "*"));
+    return resolveBashCommandCheck("FOO=bar", [unit], undefined, resolver);
+  }
+
+  it("never relieves a statement under a parse failure", () => {
+    // The unparsed floor only raises an `allow`, so a recovered unit on a
+    // catch-all `ask` is the one case relief could weaken.
+    const result = decideUnit({
+      text: "FOO=bar",
+      runsNothing: true,
+      parseUnresolved: true,
+    });
+    expect(result.state).toBe("ask");
+    expect(result.command).toBe("FOO=bar");
+  });
+
+  it("never relieves a salvaged statement", () => {
+    const result = decideUnit({
+      text: "FOO=bar",
+      runsNothing: true,
+      salvaged: true,
+    });
+    expect(result.state).toBe("ask");
+    expect(result.command).toBe("FOO=bar");
+  });
+
+  it("relieves only the statement, never the command it hosts", () => {
+    const result = decide(policy, "X=$(git push)");
+    expect(result.state).toBe("ask");
+    expect(result.command).toBe("git push");
+    expect(result.commandContext).toBe("command_substitution");
+  });
+
+  it("relieves a statement the universal default alone matched", () => {
+    const result = decide({}, "FOO=bar");
+    expect(result.state).toBe("allow");
+    expect(result.matchedPattern).toBe("runs-nothing");
+  });
+
+  it.each([
+    ["declare -i n; n='a[$(printf 1)]'", "an integer attribute"],
+    ["x='a[$(printf 1)]'; a[$x]=1", "a computed array subscript"],
+    ["unset 'a[$(printf 1)]'", "a computed unset argument"],
+    ['declare "-i" n', "a quoted integer flag"],
+    ["f=-i; declare $f n", "a computed integer flag"],
+    ["declare -n r='a[$(printf 1)]'", "a nameref"],
+    ["x='a[$(printf 1)]'; echo ${!x}", "an indirect expansion"],
+  ])(
+    "never relieves a statement that could evaluate arithmetic (%s, %s)",
+    (command) => {
+      const result = decide({ "*": "ask" }, command);
+      expect(result.state).toBe("ask");
+      expect(result.matchedPattern).toBe("<computed-arithmetic>");
+    },
+  );
+});
+
+describe("resolveBashCommandCheck: computed arithmetic", () => {
+  beforeAll(async () => {
+    await warmBashParser();
+  });
+
+  const permissive: Record<string, PermissionState> = { "*": "allow" };
+
+  it.each([
+    "echo $((x))",
+    "echo $(( $(printf 1) ))",
+    "(( x ))",
+    "[[ $x -eq 0 ]]",
+    "let x=y",
+    "declare -i n",
+    "a[$i]=1",
+  ])("floors the allowance on %s", (command) => {
+    const result = decide(permissive, command);
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("<computed-arithmetic>");
+    expect(result.floor).toBe("<computed-arithmetic>");
+  });
+
+  it.each(["echo $((1 + 2))", "echo $(( (1 + 2) * 3 ))", "echo hi", "a[1]=2"])(
+    "leaves the allowance on literal arithmetic in %s",
+    (command) => {
+      const result = decide(permissive, command);
+      expect(result.state).toBe("allow");
+    },
+  );
+
+  it("does not floor an explicit deny", () => {
+    const result = decide(
+      { "*": "allow", "echo $((x))": "deny" },
+      "echo $((x))",
+    );
+    expect(result.state).toBe("deny");
+  });
+
+  it("closes the assignment-carried arithmetic hole", () => {
+    // `x='a[$(rm -rf y)]'; echo $((x))` runs the carried code when bash evaluates
+    // the expression, so the arithmetic unit keeps the call asking even though
+    // the assignment unit is relieved and `echo *` is allowed.
+    const result = decide(
+      { "*": "allow", "echo *": "allow" },
+      "x='a[$(printf 1)]'; echo $((x))",
+    );
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("<computed-arithmetic>");
+  });
+
+  it("allows an arithmetic-free assignment chain", () => {
+    const result = decide(permissive, "x='a[$(printf 1)]'; echo hi");
+    expect(result.state).toBe("allow");
+  });
+
+  it.each([
+    ["x='a[$(printf 1)]'; echo ${PATH:x}", "a substring offset"],
+    ["x='a[$(printf 1)]'; echo ${a[x]}", "an expansion subscript"],
+    ["x='a[$(printf 1)]'; echo hi > $((x))", "a redirect destination"],
+    ["x='a[$(printf 1)]'; echo hi > $((x)) 2>&1", "a redirect destination"],
+  ])(
+    "closes arithmetic carried through %s (%s)",
+    (command) => {
+      const result = decide(
+        { "*": "ask", "echo *": "allow" },
+        command,
+      );
+      expect(result.state).toBe("ask");
+      expect(result.matchedPattern).toBe("<computed-arithmetic>");
+    },
+  );
+
+  it("closes arithmetic in a for-loop clause", () => {
+    const result = decide(
+      { "*": "ask", "echo *": "allow" },
+      "for ((i=0;i<n;i++)); do echo $i; done",
+    );
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("<computed-arithmetic>");
+  });
+
+  it.each([
+    ['echo "${arr[@]}"', "the whole-array slice"],
+    ["echo ${arr[*]}", "the whole-array slice"],
+    ["echo ${#arr[@]}", "the array length"],
+    ["echo ${arr[1]}", "a literal index"],
+    ["echo ${x:5}", "a literal substring offset"],
+    ["echo ${x:5:2}", "a literal substring offset and length"],
+    ["echo ${x: -1}", "a signed literal offset"],
+    ['echo "${x%%:*}"', "a pattern containing a colon"],
+    ["echo ${PATH//:/ }", "a substitution containing a colon"],
+    ["unset -v X", "an option word before a plain name"],
+    ["unset -f fn", "an option word before a plain name"],
+    ["declare -- n=1", "a non-attribute flag"],
+    ["echo ${!x[@]}", "the key listing"],
+    ["echo ${!x*}", "the name listing"],
+    ["echo ${!x@}", "the name listing"],
+  ])("leaves literal arithmetic in %s alone (%s)", (command) => {
+    const result = decide(permissive, command);
+    expect(result.state).toBe("allow");
+  });
+
+  it.each([
+    "echo ${x:limit}",
+    "echo ${arr[$i]}",
+    "unset X[$i]",
+    "unset -v 'a[$(printf 1)]'",
+  ])("floors computed arithmetic in %s", (command) => {
+    const result = decide(permissive, command);
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("<computed-arithmetic>");
+  });
+});
+
 function resolverOver(
   bash: Record<string, PermissionState>,
   sessionGrants: Ruleset = [],

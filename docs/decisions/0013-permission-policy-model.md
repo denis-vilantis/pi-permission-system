@@ -277,6 +277,28 @@ The clause carries no redirect refusal, for the execution-modifier clause's reas
 It does not close ADR 0009's residual for an argument-feed wrapper — `xargs rm` still runs on operands no surface ever saw, because the operands arrive on stdin.
 That residual is exactly what the operator accepts by writing the declaration; the review log records `floorExemption: "declared"` so an allow the floor once prompted for stays auditable to that acceptance rather than to a proof.
 
+### Amendment, 2026-12-14 — a statement that runs no command is not a command
+
+§10's leaf rule gives a simple command "the bash-surface rule for the unit".
+An assignment, a declaration (`export A=b`, `declare n=1`), or `unset` is not a simple command: the shell runs it for its side effect on its own state, and every execution it hosts is a unit of its own already.
+Yet under a policy of specific allows each of them took the catch-all `ask` (`FOO=bar`, `out=$(git rev-parse HEAD)`), which is a large source of over-prompting in the local review log.
+
+**A statement unit whose only match is the bash catch-all (`*`) or the universal default contributes nothing to the fold.**
+An explicit pattern on its text still decides (`"export PATH=*": "ask"`), and so do the three facts that say the statement is not inert: computed arithmetic (below), a parse failure, and a region recovered by salvage.
+When every unit of the call is relieved the verdict is `allow`, recorded as `runs-nothing`: the parse proved the call only assigns shell state, so there is nothing for the user to approve.
+A relieved unit stays in the enumeration, so the empty-parse base case (`<unparseable-bash-command>`) is untouched, and the executions a statement hosts keep deciding on their own rules.
+
+**A unit holding arithmetic evaluation has its `allow` floored, and a catch-all `ask` rewritten to name the same reason.**
+Arithmetic re-parses its operand as shell, so `x='a[$(rm y)]'; echo $((x))` runs the carried code with no substitution node anywhere for the walk to find, and `declare -i n` makes the same evaluation happen at assignment time.
+Four forms are arithmetic by construction and are floored whatever their operands: `for (( … ))`, `let`, a declaration the integer attribute or a nameref could reach (a literal `-i` or `-n`, a quoted flag, a computed flag), and `unset` of anything but a plain name.
+The rest are floored when their expression is not literal: `$(( … ))`, `(( … ))`, an arithmetic `[[ … ]]` operator (`-eq`, `-ne`, `-lt`, `-le`, `-gt`, `-ge`), a substring expansion with a computed offset (`${PATH:x}`), an array subscript that is not a literal index or the `@`/`*` slice, an indirect expansion `${!x}` (the listings `${!x[@]}`, `${!x*}`, and `${!x@}` read no subscript), and arithmetic in a redirect destination.
+Both raise the verdict to `ask` with the recorded reason `<computed-arithmetic>`.
+A session grant is never floored, as with §11's floors: a grant the operator gave covers the command it matched, and the suggestion for a floored ask is the exact text, not the arity wildcard.
+Arithmetic evaluation over a value the shell did not write literally remains a residual this clause reduces but does not close: `${x@P}`, a subscript whose name arrives from another invocation, and a nameref bound in one call and expanded in another still escape it.
+
+**Split assignments equal prefix assignments.**
+`PATH=/tmp/bin; git status` is now as allowed as `PATH=/tmp/bin git status`, which the prefix stripping already allowed; `LD_PRELOAD`, `BASH_ENV`, and `GIT_SSH_COMMAND` behave the same way, and an operator who wants them gated writes an explicit pattern (`"PATH=*": "ask"`).
+
 ## Context
 
 ### The reported gap

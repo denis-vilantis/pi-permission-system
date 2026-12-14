@@ -35,6 +35,20 @@ import type { PermissionCheckResult } from "#src/types";
  * A trivially-empty command (an empty, whitespace-only, or comment-only line)
  * has genuinely nothing to gate, so the whole `command` is resolved as before.
  *
+ * A statement that runs no command of its own (an assignment, a declaration, or
+ * `unset`) is dropped from the fold when the only rule that matched its text is
+ * the bash catch-all or the universal default (ADR 0013, amendment of
+ * 2026-12-14): the catch-all names commands, and there is no command here to
+ * approve. A unit hosting computed arithmetic, carrying a parse failure, or
+ * recovered from a salvaged region is never dropped. A call whose every unit is
+ * relieved is `allow`ed, recorded as `runs-nothing`; an explicit pattern on the
+ * statement's text still decides.
+ *
+ * A unit holding arithmetic evaluation of a computed value has its `allow`
+ * floored to `ask` (`<computed-arithmetic>`), because arithmetic re-parses its
+ * operand as shell: `x='a[$(rm y)]'; echo $((x))` runs the carried code with no
+ * substitution node for the walk to find.
+ *
  * When the *primary* parse matched nothing, the whole command string is the
  * only surface an explicit `deny` can reach, so it is resolved first and a
  * `deny` covering it denies outright rather than being masked into an
@@ -76,6 +90,18 @@ const UNPARSED_SUBTREE_SENTINEL = "<unparsed-bash-subtree>";
  */
 const UNPARSEABLE_COMMAND_SENTINEL = "<unparseable-bash-command>";
 
+/**
+ * The synthetic `matchedPattern` recorded when a unit's arithmetic evaluation
+ * could run code the walk cannot see, so its `allow` is floored to `ask`.
+ */
+const COMPUTED_ARITHMETIC_SENTINEL = "<computed-arithmetic>";
+
+/**
+ * The synthetic `matchedPattern` recorded when the whole call is statements that
+ * run no command (`FOO=bar`), which the gate allows rather than asks about.
+ */
+const RUNS_NOTHING_SENTINEL = "runs-nothing";
+
 export function resolveBashCommandCheck(
   command: string,
   commands: BashCommand[],
@@ -114,10 +140,67 @@ export function resolveBashCommandCheck(
   const results = commands.map((cmd) =>
     resolveCommandUnit(cmd, command, agentName, resolver),
   );
+  const gating = results.filter((result, index) => {
+    const cmd = commands[index];
+    return cmd === undefined || !runsNothingOnCatchAll(cmd, result);
+  });
   const winner =
-    pickMostRestrictive(results) ??
-    resolveOnBashSurface(command, [], agentName, resolver);
-  return withAskingUnits(withChainFloor(winner, results), results);
+    pickMostRestrictive(gating) ??
+    (gating.length === 0 && results.length > 0
+      ? runsNothingAllow(command)
+      : resolveOnBashSurface(command, [], agentName, resolver));
+  return withAskingUnits(withChainFloor(winner, gating), gating);
+}
+
+/**
+ * Whether a statement unit contributes nothing to the fold because the only
+ * rule that matched it is the bash catch-all (`*`) or the universal default.
+ *
+ * The catch-all names *commands*, and this unit is not one: `FOO=bar` runs no
+ * command, so there is nothing for the user to approve. An explicit pattern on
+ * the statement's text (`"export PATH=*": "ask"`) still decides, and a unit
+ * that hosts computed arithmetic arrives here already floored to
+ * `<computed-arithmetic>` rather than as a catch-all ask, so it keeps gating.
+ *
+ * A parse failure and a salvaged unit are excluded outright: neither is
+ * evidence that the statement is inert, and the unparsed floor only ever raises
+ * an `allow`, so a recovered unit sitting on a catch-all ask would otherwise be
+ * the one case relief could weaken.
+ */
+function runsNothingOnCatchAll(
+  cmd: BashCommand,
+  result: PermissionCheckResult,
+): boolean {
+  if (cmd.runsNothing !== true) return false;
+  if (cmd.parseUnresolved === true || cmd.salvaged === true) return false;
+  return isCatchAllAsk(result);
+}
+
+/** An `ask` decided by the bare `*` rule or by the universal default. */
+function isCatchAllAsk(result: PermissionCheckResult): boolean {
+  if (result.state !== "ask") return false;
+  return (
+    result.matchedPattern === "*" ||
+    (result.matchedPattern === undefined && result.origin === "builtin")
+  );
+}
+
+/**
+ * The verdict for a call whose every unit was a statement that runs nothing.
+ *
+ * Never reached for an empty command: `commands` is non-empty here, and every
+ * unit was relieved, so the parse proved the whole call only assigns shell
+ * state.
+ */
+function runsNothingAllow(command: string): PermissionCheckResult {
+  return {
+    state: "allow",
+    toolName: "bash",
+    source: "bash",
+    origin: "builtin",
+    command,
+    matchedPattern: RUNS_NOTHING_SENTINEL,
+  };
 }
 
 /**
@@ -190,9 +273,10 @@ function resolveCommandUnit(
     ? resolveWrapperUnit(cmd, wrapperKind, base, agentName, resolver)
     : base;
   const unparsed = floorUnparsedUnit(cmd, command, floored);
+  const arithmetic = floorArithmeticUnit(cmd, unparsed);
   const contextual = cmd.context
-    ? { ...unparsed, commandContext: cmd.context }
-    : unparsed;
+    ? { ...arithmetic, commandContext: cmd.context }
+    : arithmetic;
   return cmd.executedUnit === undefined
     ? contextual
     : { ...contextual, executedUnit: cmd.executedUnit };
@@ -232,6 +316,31 @@ function floorUnparsedUnit(
     return resolved;
   }
   return { ...floorToAsk(resolved, UNPARSED_SUBTREE_SENTINEL), command };
+}
+
+/**
+ * Floor a unit holding arithmetic evaluation of a computed value, so an `allow`
+ * cannot ride a rule that matched its command name.
+ *
+ * Arithmetic re-parses its operand as shell: `x='a[$(rm y)]'` in the same
+ * command, then `echo $((x))`, runs `rm y` with no substitution node anywhere
+ * for the walk to find. Every other floor keeps an explicit `deny`/`ask`, and so
+ * does this one: only an `allow` is raised, and a session grant is never floored
+ * (the user approved this exact command).
+ *
+ * A catch-all `ask` is rewritten to name the same reason, so the prompt says why
+ * rather than showing a bare `*`: a statement that hosts arithmetic is kept out
+ * of the relief (`runsNothingOnCatchAll`) and this is what the user then reads.
+ */
+function floorArithmeticUnit(
+  cmd: BashCommand,
+  resolved: PermissionCheckResult,
+): PermissionCheckResult {
+  if (!cmd.arithmeticHost || isSessionGrant(resolved)) return resolved;
+  if (resolved.state === "allow" || isCatchAllAsk(resolved)) {
+    return floorToAsk(resolved, COMPUTED_ARITHMETIC_SENTINEL);
+  }
+  return resolved;
 }
 
 /**
