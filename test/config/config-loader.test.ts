@@ -13,6 +13,7 @@ import {
   detectDeprecatedPreviewCaps,
   detectPermissiveBashFallback,
   detectUnusableDialogKeys,
+  detectUnusableWrapperDeclarations,
   findLegacyPolicyFiles,
   loadAndMergeConfigs,
   loadUnifiedConfig,
@@ -841,6 +842,29 @@ describe("mergeUnifiedConfigs", () => {
     expect(merged).not.toHaveProperty("shellTools");
   });
 
+  it("shallow-merges bashWrappers by command name", () => {
+    const merged = mergeUnifiedConfigs(
+      { bashWrappers: { rtk: { floor: "inherit" } } },
+      { bashWrappers: { xargs: { floor: "inherit" } } },
+    );
+    expect(merged.bashWrappers).toEqual({
+      rtk: { floor: "inherit" },
+      xargs: { floor: "inherit" },
+    });
+  });
+
+  it("override bashWrappers replaces a colliding command's declaration whole", () => {
+    const merged = mergeUnifiedConfigs(
+      { bashWrappers: { mytool: { kind: "prefix", leadingOperand: true } } },
+      { bashWrappers: { mytool: { floor: "inherit" } } },
+    );
+    expect(merged.bashWrappers).toEqual({ mytool: { floor: "inherit" } });
+  });
+
+  it("bashWrappers is absent when both base and override omit it", () => {
+    const merged = mergeUnifiedConfigs({ debugLog: true }, { yoloMode: false });
+    expect(merged).not.toHaveProperty("bashWrappers");
+  });
   describe("override-wins keys", () => {
     const rows: {
       key: keyof UnifiedPermissionConfig;
@@ -943,6 +967,34 @@ describe("mergeUnifiedConfigs", () => {
     it.each(rows)("$key: stays absent when both omit it", ({ key }) => {
       expect(mergeUnifiedConfigs({}, {})).not.toHaveProperty(key);
     });
+  });
+});
+
+describe("detectUnusableWrapperDeclarations", () => {
+  it("stays silent for a floor-only built-in declaration", () => {
+    expect(
+      detectUnusableWrapperDeclarations({ xargs: { floor: "inherit" } }),
+    ).toBeUndefined();
+  });
+
+  it("stays silent for a declared unknown wrapper", () => {
+    expect(
+      detectUnusableWrapperDeclarations({
+        rtk: { floor: "inherit", valueTakingOptions: ["-o"] },
+      }),
+    ).toBeUndefined();
+  });
+
+  it("warns when a built-in wrapper's arity is re-declared", () => {
+    const message = detectUnusableWrapperDeclarations({
+      xargs: { floor: "inherit", kind: "prefix" },
+    });
+    expect(message).toContain("xargs");
+    expect(message).toContain("Only 'floor' is honored");
+  });
+
+  it("ignores the declaration when none is configured", () => {
+    expect(detectUnusableWrapperDeclarations(undefined)).toBeUndefined();
   });
 });
 
@@ -1597,6 +1649,60 @@ describe("loadAndMergeConfigs", () => {
       const result = loadAndMergeConfigs(new ConfigFileReader(), agentDir, cwd);
 
       expect(result.issues).toEqual([]);
+    });
+  });
+
+  describe("bashWrappers", () => {
+    it("loads a config declaring wrappers with no issue", () => {
+      writeGlobal({
+        bashWrappers: {
+          nix: {
+            kind: "exec",
+            execFlags: ["-c", "--command"],
+            floor: "inherit",
+          },
+          rtk: { floor: "inherit" },
+        },
+      });
+
+      const result = loadAndMergeConfigs(new ConfigFileReader(), agentDir, cwd);
+
+      expect(result.issues).toEqual([]);
+      expect(result.merged.bashWrappers).toEqual({
+        nix: {
+          kind: "exec",
+          execFlags: ["-c", "--command"],
+          floor: "inherit",
+        },
+        rtk: { floor: "inherit" },
+      });
+    });
+
+    it("merges a project declaration over a global one by command name", () => {
+      writeGlobal({ bashWrappers: { rtk: { floor: "inherit" } } });
+      writeProject({ bashWrappers: { mytool: { leadingOperand: true } } });
+
+      const result = loadAndMergeConfigs(new ConfigFileReader(), agentDir, cwd);
+
+      expect(result.merged.bashWrappers).toEqual({
+        rtk: { floor: "inherit" },
+        mytool: { leadingOperand: true },
+      });
+    });
+
+    it("warns about a built-in wrapper's re-declared arity without rejecting the config", () => {
+      writeGlobal({
+        bashWrappers: { xargs: { floor: "inherit", kind: "prefix" } },
+      });
+
+      const result = loadAndMergeConfigs(new ConfigFileReader(), agentDir, cwd);
+
+      expect(result.merged.bashWrappers).toEqual({
+        xargs: { floor: "inherit", kind: "prefix" },
+      });
+      expect(result.issues).toHaveLength(1);
+      expect(result.issues[0]).toContain("xargs");
+      expect(result.issues[0]).toContain("Only 'floor' is honored");
     });
   });
 });

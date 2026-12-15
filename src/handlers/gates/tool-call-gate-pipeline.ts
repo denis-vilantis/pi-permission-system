@@ -5,7 +5,10 @@ import {
   type ShellInvocation,
 } from "#src/access-intent/tool-kind";
 import type { DeclaredCommandEffects } from "#src/config/command-effects-config";
-import type { ShellToolsConfig } from "#src/config/config-schema";
+import type {
+  BashWrappersConfig,
+  ShellToolsConfig,
+} from "#src/config/config-schema";
 import type { SkillPromptEntry } from "#src/exposure/skill-prompt-sanitizer";
 import type { PathNormalizer } from "#src/path/path-normalizer";
 import type { InfrastructureReadScope } from "#src/path/pi-infrastructure-read";
@@ -62,6 +65,14 @@ export interface ToolCallGateInputs {
    * command's path operands route by their declared effect.
    */
   getCommandEffects(): DeclaredCommandEffects;
+  /**
+   * The configured command wrappers (`bashWrappers`), or `undefined` when none
+   * are set. Relayed into the single `BashProgram.parse` so the wrapper
+   * vocabulary and floor declarations reach every bash gate and the advisory
+   * query alike, and into the bash session suggestion so a declared wrapper is
+   * not generalized past.
+   */
+  getBashWrappers(): DeepReadonly<BashWrappersConfig> | undefined;
 }
 
 /** The pipeline's optional collaborators, each absent when nothing registered one. */
@@ -107,10 +118,12 @@ export class ToolCallGatePipeline {
       this.inputs.getShellToolAliases(),
     );
     const normalizer = this.inputs.getPathNormalizer();
+    const bashWrappers = this.inputs.getBashWrappers();
     const bashProgram = shell?.command
       ? await BashProgram.parse(shell.command, normalizer, {
           workdir: shell.workdir,
           commandEffects: this.inputs.getCommandEffects(),
+          ...(bashWrappers === undefined ? {} : { wrappers: bashWrappers }),
         })
       : null;
 
@@ -165,6 +178,7 @@ export class ToolCallGatePipeline {
           pathAccess,
           shell,
           denyCoverage: this.options.denyCoverage,
+          bashWrappers,
         });
         toolDescriptor.preCheck = toolCheck;
         return toolDescriptor;

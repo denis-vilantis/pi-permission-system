@@ -81,15 +81,23 @@ export type BashCommandContext =
  * nothing (`env` alone prints the environment), so there is nothing for it to
  * hide and the unit is decided by its own rule, as `printenv` is.
  *
+ * `"declared"` — the operator declared the wrapper `floor: "inherit"` in
+ * `bashWrappers`, accepting that an argument-feed wrapper (`xargs`,
+ * `find -exec`, `sudo`) hides scope the path surfaces cannot see. The peel
+ * still has to reach a literal ordinary command; an inline-shell payload or a
+ * wrapper it cannot see past keeps the floor.
+ *
  * A named reason rather than a boolean, so the review log states *why* a
  * wrapper was let through, and so a later source (a chain verdict, a user
  * declaration) is an added member rather than a second flag. ADR 0013 §11
- * keeps both reasons package-audited; user declarations do not lift the floor.
+ * keeps the audited reasons package-audited; the declared reason is the
+ * operator's explicit acceptance, not a principal's.
  */
 export type FloorExemption =
   | "core-reader"
   | "execution-modifier"
-  | "no-command";
+  | "no-command"
+  | "declared";
 
 export interface PermissionCheckResult {
   toolName: string;

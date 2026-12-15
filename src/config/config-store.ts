@@ -197,9 +197,13 @@ export class ConfigStore
     this.declared = mergeResult.declaredCommandEffects;
     this.sources = mergeResult.sources;
 
+    const wrapperWords = new Set([
+      ...this.deps.wrapperCommandWords,
+      ...Object.keys(mergeResult.merged.bashWrappers ?? {}),
+    ]);
     const ignoredDeclarations = [
       detectShadowedCommandEffects(this.declared, this.deps.coreCommandWords),
-      detectWrapperCommandEffects(this.declared, this.deps.wrapperCommandWords),
+      detectWrapperCommandEffects(this.declared, wrapperWords),
     ].filter((issue) => issue !== undefined);
     this.configIssues = [...mergeResult.issues, ...ignoredDeclarations];
 

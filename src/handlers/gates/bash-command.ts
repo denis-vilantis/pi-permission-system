@@ -477,24 +477,31 @@ function floorToAsk(
 }
 
 /**
- * Resolve a wrapper unit whose own text resolved to `allow`, or return `base`
- * unchanged for any other unit: an ordinary command, a wrapper whose own rule
- * denied or asked, and a session grant, which the user gave for this exact
- * command.
+ * Resolve a wrapper unit whose own text resolved to `allow`, or — when config
+ * declared it `floor: "inherit"` — whose own text resolved to the catch-all
+ * `ask`, or return `base` unchanged for any other unit: an ordinary command, a
+ * wrapper whose own rule denied or asked by a pattern naming it, and a session
+ * grant, which the user gave for this exact command.
  *
  * A wrapper hides or indirects the command that should be gated, so its `allow`
  * is clamped up to a synthetic `ask` naming the kind that caused it — unless
  * the enumerator established that the floor has no reason left to hold, in
  * which case the unit is resolved by the rules of the command it runs (ADR 0013
- * §11): its inner command is a proven pure reader (#803), or every wrapper
- * layer only modifies how that command runs (#963). A wrapper that names no
+ * §11): its inner command is a proven pure reader (#803), every wrapper layer
+ * only modifies how that command runs (#963), or the operator declared the
+ * wrapper `floor: "inherit"` in `bashWrappers`. A wrapper that names no
  * command and runs nothing so (`"no-command"`, a bare `env`) has no inner
  * command to resolve, so its own rule, already in `base`, decides.
  *
- * Only an `allow` is resolved here, which is what makes the exemption unable to
- * weaken anything: an explicit `deny` or `ask` on the wrapper is returned as it
- * stands, and no inner rule is read for relief. A deny on the command the
- * wrapper runs is decided before this function, by `firstExecutedCommandDeny`.
+ * An inherited declaration also answers a catch-all `ask` (the bare `*` rule
+ * or the universal default): the operator has said the wrapper's own fallback
+ * should not mask the subcommand's verdict, while a rule that names the wrapper
+ * (any pattern but `*`) is still returned as it stands. Only the catch-all ask
+ * inherits, and only when the parse established the `"declared"` exemption, so
+ * an explicit ask or a wrapper peel that could not be proven keeps the floor.
+ *
+ * A deny on the command the wrapper runs is decided before this function, by
+ * `firstExecutedCommandDeny`.
  */
 function resolveWrapperUnit(
   cmd: BashCommand,
@@ -503,30 +510,62 @@ function resolveWrapperUnit(
   resolver: ScopedPermissionResolver,
 ): PermissionCheckResult {
   const wrapper = wrapperAllowOf(cmd);
-  if (!wrapper || base.state !== "allow" || isSessionGrant(base)) {
-    return base;
+  if (!wrapper || isSessionGrant(base)) return base;
+  if (base.state === "allow") {
+    return wrapperAllowResult(wrapper, base, agentName, resolver);
   }
+  if (
+    base.state === "ask" &&
+    cmd.wrapperFloor === "inherit" &&
+    isCatchAllAsk(base) &&
+    wrapper.kind === "inner-rule"
+  ) {
+    return resolveInnerWrapper(wrapper, base, agentName, resolver);
+  }
+  return base;
+}
+
+/** What a wrapper unit resolves to on its own `allow`. */
+function wrapperAllowResult(
+  wrapper: WrapperAllow,
+  base: PermissionCheckResult,
+  agentName: string | undefined,
+  resolver: ScopedPermissionResolver,
+): PermissionCheckResult {
   switch (wrapper.kind) {
     case "floored":
       return floorToAsk(base, wrapper.sentinel);
     case "own-rule":
       return { ...base, floorExemption: "no-command" };
     case "inner-rule":
-      // The inner command's rule decides, but the unit is still what runs: the
-      // prompt, the decision value, and the session-approval suggestion all
-      // read `command`, and naming a fragment of the command line there would
-      // offer a grant that does not cover what the user is looking at.
-      return {
-        ...resolveOnBashSurface(
-          wrapper.inner,
-          wrapper.innerSpellings,
-          agentName,
-          resolver,
-        ),
-        command: base.command,
-        floorExemption: wrapper.exemption,
-      };
+      return resolveInnerWrapper(wrapper, base, agentName, resolver);
   }
+}
+
+/**
+ * Resolve a unit by the rule of the command its wrapper runs.
+ *
+ * The inner command's rule decides, but the unit is still what runs: the
+ * prompt, the decision value, and the session-approval suggestion all read
+ * `command`, and naming a fragment of the command line there would offer a
+ * grant that does not cover what the user is looking at.
+ */
+function resolveInnerWrapper(
+  wrapper: Extract<WrapperAllow, { kind: "inner-rule" }>,
+  base: PermissionCheckResult,
+  agentName: string | undefined,
+  resolver: ScopedPermissionResolver,
+): PermissionCheckResult {
+  return {
+    ...resolveOnBashSurface(
+      wrapper.inner,
+      wrapper.innerSpellings,
+      agentName,
+      resolver,
+    ),
+    command: base.command,
+    floorExemption: wrapper.exemption,
+  };
 }
 
 /**

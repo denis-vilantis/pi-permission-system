@@ -4,7 +4,11 @@ import {
   restrictExistingPathToOwner,
 } from "#src/logging/log-file-permissions";
 import type { DeepReadonly } from "#src/types";
-import type { ReadonlyUnifiedConfig, ShellToolsConfig } from "./config-loader";
+import type {
+  BashWrappersConfig,
+  ReadonlyUnifiedConfig,
+  ShellToolsConfig,
+} from "./config-loader";
 import type {
   PromptNotificationChannel,
   SessionApprovalScope,
@@ -38,6 +42,8 @@ export interface PermissionSystemExtensionConfig {
   promptNotifications?: PromptNotificationChannel[];
   /** Non-bash tools that carry shell semantics, keyed by tool name. */
   shellTools?: ShellToolsConfig;
+  /** Config-declared command wrappers, keyed by command basename. */
+  bashWrappers?: BashWrappersConfig;
   /** Ordered names of registered live-authority chain links to consult before the terminal authorizer. */
   authorizerChain?: string[];
 }
@@ -143,6 +149,9 @@ export function normalizePermissionSystemConfig(
   }
   if (raw.shellTools !== undefined) {
     result.shellTools = raw.shellTools;
+  }
+  if (raw.bashWrappers !== undefined) {
+    result.bashWrappers = raw.bashWrappers;
   }
   if (raw.authorizerChain !== undefined) {
     result.authorizerChain = raw.authorizerChain;

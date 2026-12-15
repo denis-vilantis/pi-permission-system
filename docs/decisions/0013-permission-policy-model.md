@@ -325,6 +325,33 @@ Arithmetic evaluation over a value the shell did not write literally remains a r
 **Split assignments equal prefix assignments.**
 `PATH=/tmp/bin; git status` is now as allowed as `PATH=/tmp/bin git status`, which the prefix stripping already allowed; `LD_PRELOAD`, `BASH_ENV`, and `GIT_SSH_COMMAND` behave the same way, and an operator who wants them gated writes an explicit pattern (`"PATH=*": "ask"`).
 
+### Amendment, 2026-12-15 — a declared wrapper inherits on the operator's acceptance (v52 substrate)
+
+The two audited §11 clauses remain closed to configuration: they answer "does the wrapper hide anything that matters?" with a proof or with the wrapper's own nature.
+A third answer exists that no audit can supply: the operator knows the wrapper, and accepts what it hides (issue #3).
+
+**A wrapper declared `floor: "inherit"` in `bashWrappers` resolves by the command it runs.**
+The clause is operator-keyed, not wrapper-keyed: unlike the audited two, it is available for any command name, including `xargs`, `find -exec`, and `sudo`, and a declaration also extends the wrapper vocabulary to a command the package does not know (`nix`, `rtk`).
+The vocabulary reaches every wrapper peel — classification, `executedUnitOf`, `floorExemptionOf`, the enumerator's units and executed-command re-parse scope, and the session suggestion — so a declared wrapper gets v52's wrapper machinery unchanged: deny reach through the executed command, argument spellings, and wrapper-aware session suggestions.
+
+Five guards keep the inherited verdict naming the command that really runs:
+
+- A rule that **names** the wrapper (any pattern but `*`, whether `ask` or `deny`) decides first.
+  The catch-all `*` and the universal default ask do not mask the inner verdict, which is the gap `timeout 1200 uv run pytest` exposed.
+- A session grant is never floored or re-resolved; an exact grant on the wrapper line answers as given.
+- The peel must reach a literal ordinary command; an inline-shell payload (`rtk sh -c '…'`) and a head that is not a literal command name keep the floor.
+- A built-in wrapper may be declared, but only its `floor`: `kind`, `execFlags`, `valueTakingOptions`, and `leadingOperand` describe a wrapper the package does not know.
+  Re-declaring a built-in's arity would reintroduce the misplaced-subcommand class #1042 and #1057 produced, so the arity is ignored and the load warns.
+- A more specific audited reason is recorded first: `xargs grep foo` under `xargs: {floor: "inherit"}` still answers `core-reader`.
+
+A declared exec wrapper's `execFlags` locate its inner command but are not `find`/`fd`'s `;`/`+` terminators: `execTerminatorIndex` reads only the audited search-tool table, so a declared `nix` cannot inherit terminator handling and cut trailing words off a command it runs.
+`commandEffects` is never read for a declared wrapper, just as it is not for a built-in one, since the wrapper's arguments carry the command it runs.
+Unlike the v42 fork, the session suggestion keeps v52's wrapper-aware arity shape rather than recording a separately decided inner unit: the wrapper's words stay literal and only the inner command's arguments vary (`rtk git push *`, or the exact text when the peel cannot generalize), never `<wrapper> *`.
+
+The clause carries no redirect refusal, for the execution-modifier clause's reason: it classifies nothing and inherits a verdict, and the destination is projected onto the path surfaces whatever the floor decides.
+It does not close ADR 0009's residual for an argument-feed wrapper — `xargs rm` still runs on operands no surface ever saw, because the operands arrive on stdin.
+That residual is exactly what the operator accepts by writing the declaration; the review log records `floorExemption: "declared"` so an allow the floor once prompted for stays auditable to that acceptance rather than to a proof.
+
 ## Context
 
 ### The reported gap

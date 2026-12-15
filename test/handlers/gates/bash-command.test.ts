@@ -2,8 +2,14 @@ import { homedir } from "node:os";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { warmBashParser } from "#src/access-intent/bash/parser";
-import type { BashCommand } from "#src/access-intent/bash/program";
+import {
+  type BashCommand,
+  BashProgram,
+} from "#src/access-intent/bash/program";
+import type { WrapperVocabulary } from "#src/access-intent/bash/wrapper-analysis";
 import { resolveBashCommandCheck } from "#src/handlers/gates/bash-command";
+import { pathFlavorForPlatform } from "#src/path/path-flavor";
+import { PathNormalizer } from "#src/path/path-normalizer";
 import type { Ruleset } from "#src/policy/rule";
 import { suggestBashPattern } from "#src/presentation/pattern-suggest";
 import type { PermissionCheckResult, PermissionState } from "#src/types";
@@ -2614,5 +2620,166 @@ describe("resolveBashCommandCheck: parser-driven relief and arithmetic", () => {
     );
     expect(result.state).toBe("ask");
     expect(result.matchedPattern).toBe("<computed-arithmetic>");
+  });
+});
+
+
+describe("resolveBashCommandCheck: a wrapper declared floor: inherit", () => {
+  beforeAll(async () => {
+    await warmBashParser();
+  });
+
+  const normalizer = new PathNormalizer(
+    pathFlavorForPlatform(process.platform),
+    process.cwd(),
+  );
+  const NIX_WRAPPERS: WrapperVocabulary = {
+    nix: {
+      kind: "exec",
+      execFlags: ["-c", "--command"],
+      floor: "inherit",
+    },
+  };
+
+  function decideWith(
+    wrappers: WrapperVocabulary | undefined,
+    bash: Record<string, PermissionState>,
+    command: string,
+    sessionGrants: Ruleset = [],
+  ): PermissionCheckResult {
+    const program = BashProgram.parseSync(command, normalizer, { wrappers });
+    if (program === null) throw new Error("parser not warm");
+    return resolveBashCommandCheck(
+      command,
+      program.commands(),
+      undefined,
+      resolverOver(bash, sessionGrants),
+    );
+  }
+
+  it("decides by the subcommand under a catch-all ask", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "ask", "git push *": "allow" },
+      "nix develop -c git push",
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.command).toBe("nix develop -c git push");
+    expect(result.floorExemption).toBe("declared");
+    expect(result.matchedPattern).toBe("git push *");
+  });
+
+  it("decides by the subcommand under the universal default ask", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "git push *": "allow" },
+      "nix develop -c git push",
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.command).toBe("nix develop -c git push");
+    expect(result.floorExemption).toBe("declared");
+    expect(result.matchedPattern).toBe("git push *");
+  });
+
+  it("does not inherit when the wrapper is only declared with the ask floor", () => {
+    const result = decideWith(
+      { nix: { kind: "exec", execFlags: ["-c", "--command"] } },
+      { "*": "ask", "git push *": "allow" },
+      "nix develop -c git push",
+    );
+
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("*");
+    expect(result.floorExemption).toBeUndefined();
+  });
+
+  it("keeps a rule that names the wrapper", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "ask", "nix *": "ask", "git push *": "allow" },
+      "nix develop -c git push",
+    );
+
+    expect(result.state).toBe("ask");
+    expect(result.matchedPattern).toBe("nix *");
+    expect(result.floorExemption).toBeUndefined();
+  });
+
+  it("keeps a deny that names the wrapper", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "allow", "nix *": "deny", "git push *": "allow" },
+      "nix develop -c git push",
+    );
+
+    expect(result.state).toBe("deny");
+    expect(result.matchedPattern).toBe("nix *");
+  });
+
+  it("lets a deny on the command the wrapper runs reach it", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "allow", "nix *": "allow", "git push *": "deny" },
+      "nix develop -c git push",
+    );
+
+    expect(result.state).toBe("deny");
+    expect(result.command).toBe("nix develop -c git push");
+    expect(result.matchedPattern).toBe("git push *");
+  });
+
+  it("never re-floors an exact session grant on the wrapper", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "ask" },
+      "nix develop -c git push",
+      [sessionRule("bash", "nix develop -c git push")],
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.source).toBe("session");
+    expect(result.floorExemption).toBeUndefined();
+  });
+
+  it("resolves by the inner rule when the session granted only the inner command", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "ask" },
+      "nix develop -c git push",
+      [sessionRule("bash", "git push *")],
+    );
+
+    expect(result.state).toBe("allow");
+    expect(result.source).toBe("session");
+    expect(result.command).toBe("nix develop -c git push");
+    expect(result.floorExemption).toBe("declared");
+  });
+
+  it("keeps a declared wrapper's exec flag from acting as find's terminator", () => {
+    // `+` belongs to find/fd, never to the declared wrapper; the words after
+    // it must stay in the command the wrapper runs, so a deny on them fires.
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "allow", "* -delete": "deny" },
+      "nix develop -c time rm x + -delete",
+    );
+
+    expect(result.state).toBe("deny");
+    expect(result.command).toBe("nix develop -c time rm x + -delete");
+  });
+
+  it("keeps words after a + in the command a declared wrapper runs", () => {
+    const result = decideWith(
+      NIX_WRAPPERS,
+      { "*": "allow", "* /etc/passwd": "deny" },
+      "nix develop -c echo -delete + /etc/passwd",
+    );
+
+    expect(result.state).toBe("deny");
+    expect(result.command).toBe(
+      "nix develop -c echo -delete + /etc/passwd",
+    );
   });
 });

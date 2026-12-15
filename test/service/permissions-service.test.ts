@@ -42,6 +42,8 @@ const resolveBashAdvisoryCheck = vi.hoisted(() =>
       command: string,
       agentName: string | undefined,
       resolver: unknown,
+      normalizer: unknown,
+      wrappers: unknown,
     ) => PermissionCheckResult
   >(),
 );
@@ -105,10 +107,14 @@ function makeService(overrides?: {
   accessExtractorRegistry?: ToolAccessExtractorRegistrar &
     ToolAccessExtractorLookup;
   authorizerRegistry?: AuthorizerRegistrar;
+  bashWrappers?: { rtk: { floor: "inherit" } };
 }) {
   const resolver = overrides?.resolver ?? makeResolver();
   // The published service always answers against the parent session's cwd.
-  const session = { getPathNormalizer: () => normalizer };
+  const session = {
+    getPathNormalizer: () => normalizer,
+    getBashWrappers: () => overrides?.bashWrappers,
+  };
   const formatterRegistry =
     overrides?.formatterRegistry ?? makeFormatterRegistry();
   const accessExtractorRegistry =
@@ -170,6 +176,7 @@ describe("checkPermission", () => {
       "my-agent",
       resolver,
       normalizer,
+      undefined,
     );
     expect(result).toBe(expected);
   });
@@ -182,6 +189,20 @@ describe("checkPermission", () => {
       undefined,
       resolver,
       normalizer,
+      undefined,
+    );
+  });
+
+  it("relays the session's declared wrapper vocabulary to the advisory resolver", () => {
+    const bashWrappers = { rtk: { floor: "inherit" } } as const;
+    const { service, resolver } = makeService({ bashWrappers });
+    service.checkPermission("bash", "rtk git push");
+    expect(resolveBashAdvisoryCheck).toHaveBeenCalledWith(
+      "rtk git push",
+      undefined,
+      resolver,
+      normalizer,
+      bashWrappers,
     );
   });
 

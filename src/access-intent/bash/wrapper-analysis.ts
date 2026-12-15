@@ -44,6 +44,27 @@ export interface CommandWord extends ArgWord {
 export type WrapperKind = "opaque-payload" | "indirection";
 
 /**
+ * One command wrapper declared in config (`bashWrappers`), keyed by command
+ * basename. A declaration can extend the vocabulary (an unknown wrapper) or
+ * only change the floor of a built-in one; for a built-in name the arity
+ * fields are ignored and reported as a config warning.
+ *
+ * `floor: "inherit"` decides the unit by the command it runs, the way the
+ * audited exemptions already do. Everything else defaults to the built-in
+ * behavior: an indirection wrapper's `allow` is floored to `ask`.
+ */
+export interface WrapperDeclaration {
+  readonly floor?: "ask" | "inherit";
+  readonly kind?: "prefix" | "exec";
+  readonly execFlags?: readonly string[];
+  readonly valueTakingOptions?: readonly string[];
+  readonly leadingOperand?: boolean;
+}
+
+/** The declared wrapper vocabulary, keyed by command basename. */
+export type WrapperVocabulary = Readonly<Record<string, WrapperDeclaration>>;
+
+/**
  * Classify a command unit's words as a floored wrapper, or `undefined` for an
  * ordinary command. `words[0]` is the command name; a leading
  * `variable_assignment` prefix is already stripped by the caller. The command
@@ -54,14 +75,16 @@ export type WrapperKind = "opaque-payload" | "indirection";
  * argument the enumerator does not re-parse (#481).
  *
  * `"indirection"`: an always-invoking prefix/exec wrapper
- * ({@link INDIRECTION_WRAPPER_NAMES}), or a search tool
+ * ({@link INDIRECTION_WRAPPER_NAMES}), a search tool
  * ({@link EXEC_CONDITIONAL_WRAPPERS}, `find`/`fd`) carrying a per-result exec
- * flag — the inner command is a visible argument that a `<cmd> *` rule would
- * otherwise never match (#490). A bare `find`/`fd` search runs no subcommand and
- * is not flagged.
+ * flag, or a config-declared wrapper that runs a following command — the inner
+ * command is a visible argument that a `<cmd> *` rule would otherwise never
+ * match (#490). A bare `find`/`fd` search, or a declared `exec` wrapper with no
+ * exec flag, runs no subcommand and is not flagged.
  */
 export function classifyWrapperWords(
   words: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
 ): WrapperKind | undefined {
   const commandName = wrapperName(words);
   if (commandName === undefined) return undefined;
@@ -72,7 +95,12 @@ export function classifyWrapperWords(
   }
   if (INDIRECTION_WRAPPER_NAMES.has(commandName)) return "indirection";
   if (execFlagIndex(commandName, args) !== -1) return "indirection";
-  return undefined;
+  if (declaredExecFlagIndex(commandName, args, vocabulary) !== -1) {
+    return "indirection";
+  }
+  const declared = declaredArity(commandName, vocabulary);
+  if (declared === undefined || declared.kind === "exec") return undefined;
+  return "indirection";
 }
 
 /**
@@ -89,16 +117,19 @@ export function classifyWrapperWords(
  * (`bash -c`), so each caller decides for itself what reading past the end of
  * `words` is worth.
  */
-export function inlineShellPayloadIndex(words: readonly CommandWord[]): number {
+export function inlineShellPayloadIndex(
+  words: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
+): number {
   let base = 0;
   let current = words;
 
   for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth++) {
     const direct = directPayloadIndex(current);
     if (direct !== -1) return base + direct;
-    if (classifyWrapperWords(current) !== "indirection") return -1;
+    if (classifyWrapperWords(current, vocabulary) !== "indirection") return -1;
 
-    const start = innerCommandIndex(current);
+    const start = innerCommandIndex(current, vocabulary);
     if (start === -1 || start >= current.length) return -1;
     const end = execTerminatorIndex(current, start);
     base += start;
@@ -151,8 +182,9 @@ function directPayloadIndex(words: readonly CommandWord[]): number {
 export function executedUnitOf(
   unitText: string,
   words: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
 ): ExecutedUnit | null {
-  const unwrapped = unwrapIndirection(words, unitText);
+  const unwrapped = unwrapIndirection(words, unitText, vocabulary);
   const facts = {
     runsInAnotherDirectory: unwrapped.runsInAnotherDirectory,
     runsOpaqueCommandLine: unwrapped.peeled.some(runsOpaqueCommandLine),
@@ -281,13 +313,14 @@ function namesOption(
 export function floorExemptionOf(
   words: readonly CommandWord[],
   statement: { readonly writesViaRedirect: boolean },
+  vocabulary?: WrapperVocabulary,
 ): FloorExemption | undefined {
-  if (classifyWrapperWords(words) !== "indirection") return undefined;
+  if (classifyWrapperWords(words, vocabulary) !== "indirection") return undefined;
   if (namesNoCommand(words)) return "no-command";
 
   // Only the peeled words matter here, so the walk is handed no source span to
   // cut from — the text slice is `executedUnitOf`'s product, not this one's.
-  const unwrapped = unwrapIndirection(words, "");
+  const unwrapped = unwrapIndirection(words, "", vocabulary);
   if (
     unwrapped.kind === "opaque" ||
     unwrapped.peeled.length === 0 ||
@@ -301,9 +334,39 @@ export function floorExemptionOf(
   const provesRead =
     proveCommandEffect(head, unwrapped.words.slice(1)).effect === "read";
   if (provesRead && !statement.writesViaRedirect) return "core-reader";
-  return onlyModifiesExecution(unwrapped.peeled, unwrapped.words)
-    ? "execution-modifier"
+  if (onlyModifiesExecution(unwrapped.peeled, unwrapped.words, vocabulary)) {
+    return "execution-modifier";
+  }
+  return declaredInheritanceApplies(words, unwrapped.words, vocabulary)
+    ? "declared"
     : undefined;
+}
+
+/**
+ * True when config declared this wrapper `floor: "inherit"` and the peel ended
+ * at a literal ordinary command, so the inner command's own rule names what
+ * runs.
+ *
+ * No effect proof and no redirect refusal apply: unlike the core-reader clause
+ * this classifies nothing and inherits a verdict, so a redirect destination is
+ * gated by the path surfaces exactly as for the bare command. Only the two
+ * ways the inherited verdict could name the wrong command are refused — an
+ * inline-shell payload (an unparsed program) and an inner head that is not a
+ * literal command name.
+ */
+function declaredInheritanceApplies(
+  words: readonly CommandWord[],
+  inner: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
+): boolean {
+  const name = wrapperName(words);
+  const declared =
+    name === undefined ? undefined : declaredWrapper(name, vocabulary);
+  return (
+    declared?.floor === "inherit" &&
+    classifyWrapperWords(inner, vocabulary) === undefined &&
+    isLiteralCommandName(inner.at(0)?.text ?? "")
+  );
 }
 
 /**
@@ -381,8 +444,12 @@ function carriesComputedWord(layer: readonly CommandWord[]): boolean {
 function onlyModifiesExecution(
   peeled: readonly (readonly CommandWord[])[],
   inner: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
 ): boolean {
-  return peeled.every(isAdmittedModifierLayer) && reachedLiteralCommand(inner);
+  return (
+    peeled.every(isAdmittedModifierLayer) &&
+    reachedLiteralCommand(inner, vocabulary)
+  );
 }
 
 /**
@@ -390,9 +457,12 @@ function onlyModifiesExecution(
  * a wrapper it could not see past, and not shell syntax standing where the
  * command name should be.
  */
-function reachedLiteralCommand(inner: readonly CommandWord[]): boolean {
+function reachedLiteralCommand(
+  inner: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
+): boolean {
   return (
-    classifyWrapperWords(inner) === undefined &&
+    classifyWrapperWords(inner, vocabulary) === undefined &&
     isLiteralCommandName(inner.at(0)?.text ?? "")
   );
 }
@@ -470,14 +540,17 @@ function isLiteralCommandName(text: string): boolean {
  * The count is summed over the peeled layers rather than taken from the inner
  * command's length, since the walk trims an exec terminator off the end.
  */
-export function sessionCommandIndex(tokens: readonly string[]): number | null {
+export function sessionCommandIndex(
+  tokens: readonly string[],
+  vocabulary?: WrapperVocabulary,
+): number | null {
   const words = literalWordsOf(tokens);
-  if (classifyWrapperWords(words) === undefined) return 0;
+  if (classifyWrapperWords(words, vocabulary) === undefined) return 0;
   if (words.some((word) => word.computed)) return null;
-  const unwrapped = unwrapIndirection(words, "");
+  const unwrapped = unwrapIndirection(words, "", vocabulary);
   if (unwrapped.kind === "opaque") return null;
   if (!unwrapped.peeled.every(generalizesLayer)) return null;
-  if (!reachedLiteralCommand(unwrapped.words)) return null;
+  if (!reachedLiteralCommand(unwrapped.words, vocabulary)) return null;
   return unwrapped.peeled.reduce((count, layer) => count + layer.length, 0);
 }
 
@@ -590,6 +663,7 @@ type UnwrapResult =
 function unwrapIndirection(
   words: readonly CommandWord[],
   unitText: string,
+  vocabulary?: WrapperVocabulary,
 ): UnwrapResult {
   let text = unitText;
   let current = words;
@@ -597,7 +671,7 @@ function unwrapIndirection(
   let runsInAnotherDirectory = false;
 
   for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth++) {
-    const kind = classifyWrapperWords(current);
+    const kind = classifyWrapperWords(current, vocabulary);
     if (kind === undefined) break;
 
     if (kind === "opaque-payload") {
@@ -611,7 +685,7 @@ function unwrapIndirection(
       };
     }
 
-    const start = innerCommandIndex(current);
+    const start = innerCommandIndex(current, vocabulary);
     if (start === -1 || start >= current.length) break;
     const end = execTerminatorIndex(current, start);
     const layer = current.slice(0, start);
@@ -681,17 +755,23 @@ function unquote(text: string): string {
  * `-1` for any option its grammar refuses; every other wrapper is read by the
  * per-wrapper tables.
  */
-function innerCommandIndex(words: readonly CommandWord[]): number {
+function innerCommandIndex(
+  words: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
+): number {
   const name = wrapperName(words);
   if (name === undefined) return -1;
 
   const argTexts = words.slice(1).map((word) => word.text);
   const execFlag = execFlagIndex(name, argTexts);
   if (execFlag !== -1) return execFlag + 2;
+  const declaredExecFlag = declaredExecFlagIndex(name, argTexts, vocabulary);
+  if (declaredExecFlag !== -1) return declaredExecFlag + 2;
 
+  const declared = declaredArity(name, vocabulary);
   const grammar = GETOPT_GRAMMARS.get(name);
   return grammar === undefined
-    ? tableInnerIndex(words, name)
+    ? tableInnerIndex(words, name, declared)
     : getoptInnerIndex(words, grammar);
 }
 
@@ -808,11 +888,22 @@ function resolveLongOption(
 /**
  * {@link innerCommandIndex} for a wrapper described by the per-wrapper tables:
  * its value-taking options ({@link VALUE_TAKING_FLAGS}) and whether it takes a
- * leading operand ({@link LEADING_OPERAND_WRAPPERS}).
+ * leading operand ({@link LEADING_OPERAND_WRAPPERS}), or — for a wrapper the
+ * package does not know — the arity its declaration gave it.
  */
-function tableInnerIndex(words: readonly CommandWord[], name: string): number {
-  const valueTaking = VALUE_TAKING_FLAGS.get(name) ?? EMPTY_FLAGS;
-  let operandPending = LEADING_OPERAND_WRAPPERS.has(name);
+function tableInnerIndex(
+  words: readonly CommandWord[],
+  name: string,
+  declared?: WrapperDeclaration,
+): number {
+  const valueTaking =
+    declared === undefined
+      ? (VALUE_TAKING_FLAGS.get(name) ?? EMPTY_FLAGS)
+      : new Set(declared.valueTakingOptions ?? []);
+  let operandPending =
+    declared === undefined
+      ? LEADING_OPERAND_WRAPPERS.has(name)
+      : declared.leadingOperand === true;
   let index = 1;
 
   while (index < words.length) {
@@ -939,6 +1030,23 @@ export const WRAPPER_COMMAND_NAMES: ReadonlySet<string> = new Set([
   ...SHELL_WRAPPER_NAMES,
   ...INDIRECTION_WRAPPER_NAMES,
 ]);
+
+/**
+ * True for a command name in one of the audited vocabulary tables.
+ *
+ * A config declaration may change a built-in wrapper's floor, but not its
+ * option arity: the audited table is what `sudo -e` (#1042) and `time --out`
+ * (#1057) got wrong, and a second, user-supplied table would multiply that
+ * class of bypass. The config loader reports any re-declared arity as a
+ * warning, and the arity is ignored.
+ */
+export function isBuiltinWrapperName(name: string): boolean {
+  return (
+    WRAPPER_COMMAND_NAMES.has(name) ||
+    EXEC_CONDITIONAL_WRAPPERS.has(name) ||
+    OPAQUE_COMMAND_LINE_WRAPPERS.has(name)
+  );
+}
 
 /**
  * Search tools that invoke a command per result only when an exec flag is
@@ -1366,6 +1474,42 @@ function wrapperName(words: readonly CommandWord[]): string | undefined {
   return words.length === 0 ? undefined : basename(words[0].text);
 }
 
+/** The config declaration for a command name, when one exists. */
+function declaredWrapper(
+  name: string,
+  vocabulary?: WrapperVocabulary,
+): WrapperDeclaration | undefined {
+  return vocabulary?.[name];
+}
+
+/**
+ * The declaration's arity fields, when they may be honored: a built-in
+ * wrapper's option grammar is package-audited and read-only, so only `floor`
+ * reaches a built-in name.
+ */
+function declaredArity(
+  name: string,
+  vocabulary?: WrapperVocabulary,
+): WrapperDeclaration | undefined {
+  if (isBuiltinWrapperName(name)) return undefined;
+  return declaredWrapper(name, vocabulary);
+}
+
+/**
+ * True when config declared this unit's wrapper `floor: "inherit"`, so the gate
+ * may let the subcommand's own rule decide. The parse-time half of the
+ * question, beside the resolution-time precedence in `resolveWrapperUnit`.
+ */
+export function wrapperInheritsFloor(
+  words: readonly CommandWord[],
+  vocabulary?: WrapperVocabulary,
+): boolean {
+  const name = wrapperName(words);
+  return (
+    name !== undefined && declaredWrapper(name, vocabulary)?.floor === "inherit"
+  );
+}
+
 /**
  * True when an argument list has a short-flag cluster containing `c` before any
  * `--` end-of-options marker (`-c`, `-ec`, `-xc`) — the inline-shell payload
@@ -1386,10 +1530,35 @@ function shortFlagCIndex(args: readonly string[]): number {
   return -1;
 }
 
-/** Index within `args` of a matched per-result exec flag, or `-1`. */
+/**
+ * Index within `args` of a matched built-in per-result exec flag, or `-1`.
+ *
+ * Deliberately built-in only: {@link execTerminatorIndex} reads it to decide
+ * whether a `;`/`+` ends the inner command, which is `find`/`fd`'s grammar.
+ * A config-declared exec wrapper has its own lookup
+ * ({@link declaredExecFlagIndex}), so a declared `nix` does not inherit
+ * `find`'s terminators.
+ */
 function execFlagIndex(commandName: string, args: readonly string[]): number {
   const execFlags = EXEC_CONDITIONAL_WRAPPERS.get(commandName);
   if (!execFlags) return -1;
+  return args.findIndex((arg) => execFlags.has(arg));
+}
+
+/**
+ * Index within `args` of a matched exec flag of a config-declared `exec`
+ * wrapper, or `-1`. Ignored for a built-in wrapper, whose audited exec flags
+ * are {@link EXEC_CONDITIONAL_WRAPPERS}.
+ */
+function declaredExecFlagIndex(
+  commandName: string,
+  args: readonly string[],
+  vocabulary?: WrapperVocabulary,
+): number {
+  const declared = declaredArity(commandName, vocabulary);
+  if (declared?.kind !== "exec") return -1;
+  const execFlags = new Set(declared.execFlags ?? []);
+  if (execFlags.size === 0) return -1;
   return args.findIndex((arg) => execFlags.has(arg));
 }
 

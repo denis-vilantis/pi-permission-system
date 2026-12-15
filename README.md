@@ -18,15 +18,14 @@
 > - `sessionApprovalScope`: widen the pattern a "for this session" path grant
 >   records — `"parent-dir"` (default), `"repo-root"` (the nearest `.git` ancestor),
 >   or a number of directories to rise above the accessed directory.
+> - `bashWrappers`: declare a command wrapper the package does not know (`rtk`) and/or
+>   make a wrapper decide by the command it runs instead of its own text
+>   (`{ "rtk": { "floor": "inherit" } }`). Only `floor` is honored for a built-in
+>   wrapper; its option arity stays package-audited.
 > - Inert-statement relief and the computed-arithmetic floor (backported onto
 >   v52): a bare assignment, declaration, or `unset` no longer takes the catch-all
 >   `ask` when nothing but `*` matched it, and a unit evaluating computed
 >   arithmetic is floored to `ask` without a wildcard session suggestion.
->
-> **Not yet in this port:** `bashWrappers` (declared wrappers, `floor: "inherit"`)
-> is absent until the stage-2 commit restores it on v52's wrapper machinery.
-> Because the v52 config schema is strict, a config that still sets
-> `bashWrappers` is rejected whole until then — do not deploy this branch.
 >
 > Everything else is upstream at v52.0.0. Sync by porting the upstream package tree forward (see `docs/` for the fork deltas).
 

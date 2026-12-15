@@ -181,6 +181,16 @@ When the inner command cannot be established from the words alone, the suggestio
 
 This changes only the suggested pattern; the wrapper floors and their exemptions are unchanged.
 
+A wrapper declared [`floor: "inherit"`](configuration.md#declared-wrappers--bashwrappers) in `bashWrappers` is suggested by the same rules as any other wrapper: the declaration makes it recognizable, the wrapper's own words stay literal, and only the inner command's arguments are wildcarded.
+
+| Example command (declared wrapper) | Suggested pattern |
+| ---------------------------------- | ----------------- |
+| `rtk git push` (`rtk` prefix)      | `rtk git push *`  |
+| `nix develop -c git push` (`nix` exec, `-c` stops generalization) | `nix develop -c git push` |
+
+A declared wrapper never yields `<wrapper> *`, because such a grant would approve every inner command the wrapper can run.
+When the peel cannot generalize (an exec flag, an option, an opaque payload, or a computed word), the suggestion is the exact text.
+
 ## Review Log Entries
 
 The review log records session approval decisions:

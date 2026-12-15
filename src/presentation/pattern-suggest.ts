@@ -2,7 +2,10 @@ import {
   prefix,
   stripBashCommentLines,
 } from "#src/access-intent/bash/bash-arity";
-import { sessionCommandIndex } from "#src/access-intent/bash/wrapper-analysis";
+import {
+  sessionCommandIndex,
+  type WrapperVocabulary,
+} from "#src/access-intent/bash/wrapper-analysis";
 import {
   type CapabilityDirection,
   PATH_BEARING_TOOLS,
@@ -40,7 +43,10 @@ export interface SessionApprovalSuggestion {
  * - Wrapper whose inner command cannot be proven: the exact command, with no
  *   wildcard (`watch mytool x`).
  */
-export function suggestBashPattern(command: string): string {
+export function suggestBashPattern(
+  command: string,
+  wrappers?: WrapperVocabulary,
+): string {
   const stripped = exactBashCommand(command);
   if (!stripped) return "";
   const tokens = stripped.split(/\s+/);
@@ -48,7 +54,7 @@ export function suggestBashPattern(command: string): string {
   // A wrapper's words are split only where bash splits them: `\s` also splits
   // on a non-breaking space or `\r`, which would read `rm<NBSP>-rf` as `rm`.
   const words = stripped.split(BASH_BLANKS);
-  const commandIndex = sessionCommandIndex(words);
+  const commandIndex = sessionCommandIndex(words, wrappers);
   if (commandIndex === null) return stripped;
   if (commandIndex > 0) return wrappedPattern(words, commandIndex);
   const meaningful = prefix(tokens);
@@ -283,12 +289,13 @@ function buildLabel(pattern: string, surface: string): string {
 export function suggestSessionPattern(
   surface: string,
   value: string,
+  wrappers?: WrapperVocabulary,
 ): SessionApprovalSuggestion {
   let pattern: string;
 
   switch (surface) {
     case "bash":
-      pattern = suggestBashPattern(value);
+      pattern = suggestBashPattern(value, wrappers);
       break;
     case "mcp":
       pattern = suggestMcpPattern(value);
@@ -370,9 +377,10 @@ export const NO_COVERED_DENIES: CoveredDenies = () => [];
 export function suggestBashSessionPattern(
   command: string,
   coveredDenies: CoveredDenies,
+  wrappers?: WrapperVocabulary,
 ): SessionApprovalSuggestion {
-  const denies = bashCoveredDenies(command, coveredDenies);
-  const pattern = denyAwareBashPattern(command, denies);
+  const denies = bashCoveredDenies(command, coveredDenies, wrappers);
+  const pattern = denyAwareBashPattern(command, denies, wrappers);
   return {
     surface: "bash",
     pattern,
@@ -409,12 +417,13 @@ export interface BashSessionUnit {
  */
 export function suggestBashChainSessionPatterns(
   units: readonly BashSessionUnit[],
+  wrappers?: WrapperVocabulary,
 ): SessionPatternsSuggestion {
   const choices = units
     .map(({ command, coveredDenies: denies = [], exact = false }) => ({
       pattern: exact
         ? command.trim()
-        : denyAwareBashPattern(command, denies),
+        : denyAwareBashPattern(command, denies, wrappers),
       denies,
     }))
     .filter((choice) => choice.pattern !== "");
@@ -435,8 +444,9 @@ export function suggestBashChainSessionPatterns(
 export function bashCoveredDenies(
   command: string,
   coveredDenies: CoveredDenies,
+  wrappers?: WrapperVocabulary,
 ): readonly string[] {
-  const arityPattern = suggestBashPattern(command);
+  const arityPattern = suggestBashPattern(command, wrappers);
   return arityPattern === "" ? [] : coveredDenies(arityPattern);
 }
 
@@ -447,9 +457,10 @@ export function bashCoveredDenies(
 function denyAwareBashPattern(
   command: string,
   denies: readonly string[],
+  wrappers?: WrapperVocabulary,
 ): string {
   return denies.length === 0
-    ? suggestBashPattern(command)
+    ? suggestBashPattern(command, wrappers)
     : exactBashCommand(command);
 }
 

@@ -685,3 +685,38 @@ describe("buildForwardedScopeLabels", () => {
     ).toBe("The whole session — allow 2 paths for parent and all subagents");
   });
 });
+
+
+describe("suggestBashPattern with declared wrappers", () => {
+  const wrappers = {
+    rtk: { floor: "inherit" as const },
+    nix: {
+      kind: "exec" as const,
+      execFlags: ["-c", "--command"],
+      floor: "inherit" as const,
+    },
+  };
+
+  it("keeps a declared prefix wrapper's words literal before the inner prefix", () => {
+    expect(suggestBashPattern("rtk git push", wrappers)).toBe(
+      "rtk git push *",
+    );
+  });
+
+  it("would generalize an undeclared wrapper to the wrapper wildcard", () => {
+    expect(suggestBashPattern("rtk git push")).toBe("rtk *");
+  });
+
+  it("offers the exact text when the declared wrapper's peel cannot generalize", () => {
+    expect(suggestBashPattern("nix develop -c git push", wrappers)).toBe(
+      "nix develop -c git push",
+    );
+  });
+
+  it("passes declarations through the surface suggestion", () => {
+    expect(suggestSessionPattern("bash", "rtk git push", wrappers)).toMatchObject({
+      surface: "bash",
+      pattern: "rtk git push *",
+    });
+  });
+});

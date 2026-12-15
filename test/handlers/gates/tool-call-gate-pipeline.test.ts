@@ -321,6 +321,37 @@ describe("ToolCallGatePipeline", () => {
         { workdir: undefined, commandEffects: declared },
       );
     });
+
+    it("hands the session's declared bash wrappers to BashProgram.parse", async () => {
+      const wrappers = {
+        nix: {
+          kind: "exec" as const,
+          execFlags: ["-c", "--command"],
+          floor: "inherit" as const,
+        },
+      };
+      const inputs = makeGateInputs({ getBashWrappers: () => wrappers });
+      const { runner } = makeGateRunner();
+      const pipeline = new ToolCallGatePipeline(
+        makeResolver(makeCheckResult()),
+        inputs,
+      );
+
+      await pipeline.evaluate(
+        makeTcc({ toolName: "bash", input: { command: "nix develop -c git push" } }),
+        runner,
+      );
+
+      expect(mockBashProgramParse).toHaveBeenCalledWith(
+        "nix develop -c git push",
+        expect.any(PathNormalizer),
+        {
+          workdir: undefined,
+          commandEffects: NO_DECLARED_COMMAND_EFFECTS,
+          wrappers,
+        },
+      );
+    });
   });
 
   describe("evaluate — aliased shell tool (#574)", () => {

@@ -785,3 +785,39 @@ describe("describeToolGate: a floored bash ask's session suggestion", () => {
     ]);
   });
 });
+
+
+describe("describeToolGate: a declared wrapper's session suggestion", () => {
+  const bashWrappers = {
+    rtk: { floor: "inherit" as const },
+    nix: {
+      kind: "exec" as const,
+      execFlags: ["-c", "--command"],
+      floor: "inherit" as const,
+    },
+  };
+
+  function patternsFor(command: string): string[] {
+    const desc = describeToolGate(
+      makeTcc({ toolName: "bash", input: { command } }),
+      makeCheckResult("ask", {
+        toolName: "bash",
+        source: "bash",
+        command,
+      }),
+      makeFormatter(),
+      { bashWrappers },
+    );
+    return (desc.sessionApproval?.grants ?? []).map((grant) => grant.pattern);
+  }
+
+  it("offers the literal wrapper words plus the inner prefix, never <wrapper> *", () => {
+    expect(patternsFor("rtk git push")).toEqual(["rtk git push *"]);
+  });
+
+  it("offers the exact text for an exec wrapper whose options keep it exact", () => {
+    expect(patternsFor("nix develop -c git push")).toEqual([
+      "nix develop -c git push",
+    ]);
+  });
+});

@@ -828,6 +828,80 @@ describe("config/config.example.json", () => {
   });
 });
 
+describe("bashWrappers field", () => {
+  it("accepts a declared prefix wrapper", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: {
+        rtk: {
+          floor: "inherit",
+          kind: "prefix",
+          valueTakingOptions: ["-o"],
+          leadingOperand: false,
+        },
+      },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("accepts a declared exec wrapper", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: { myfind: { kind: "exec", execFlags: ["-run"] } },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("accepts a floor-only entry for a built-in wrapper", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: { xargs: { floor: "inherit" } },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects an exec wrapper with no exec flag", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: { myfind: { kind: "exec" } },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects execFlags on a prefix wrapper", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: { rtk: { execFlags: ["-run"] } },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects prefix fields on an exec wrapper", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: {
+        myfind: { kind: "exec", execFlags: ["-run"], leadingOperand: true },
+      },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an unknown field inside a declaration", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: { rtk: { floor: "inherit", extra: true } },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects a floor other than ask or inherit", () => {
+    const result = unifiedConfigSchema.safeParse({
+      bashWrappers: { rtk: { floor: "allow" } },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("appears in the generated JSON Schema", () => {
+    const schema = buildPermissionsJsonSchema() as {
+      properties: Record<string, unknown>;
+    };
+    expect(schema.properties.bashWrappers).toBeDefined();
+  });
+});
+
 describe("committed schemas/permissions.schema.json is in sync", () => {
   it("equals the generated schema (run `pnpm run gen:schema` if this fails)", () => {
     const committedPath = join(

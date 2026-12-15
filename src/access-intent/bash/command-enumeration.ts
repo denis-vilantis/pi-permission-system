@@ -19,6 +19,8 @@ import {
   inlineShellPayloadIndex,
   MAX_UNWRAP_DEPTH,
   type WrapperKind,
+  type WrapperVocabulary,
+  wrapperInheritsFloor,
 } from "./wrapper-analysis";
 
 export type { WrapperKind } from "./wrapper-analysis";
@@ -83,6 +85,12 @@ export interface BashCommand {
    * and an established {@link executedUnit}.
    */
   readonly floorExemption?: FloorExemption;
+  /**
+   * Set when config declared this wrapper `floor: "inherit"`, so the gate lets
+   * the subcommand's own rule decide even when the wrapper matched only the
+   * universal fallback. Absent for a wrapper whose floor is the built-in one.
+   */
+  readonly wrapperFloor?: "inherit";
   /**
    * Set when this unit was emitted from, or beneath, a statement holding a
    * region tree-sitter could not resolve. Its decision is floored to at least
@@ -209,6 +217,11 @@ interface UnitScope {
    */
   readonly speller?: ArgumentSpeller;
   /**
+   * The config-declared wrapper vocabulary, relayed unchanged so every unit of
+   * the program is classified and exempted by the same declarations.
+   */
+  readonly wrappers?: WrapperVocabulary;
+  /**
    * The parser a wrapper unit's executed command is re-parsed with. Relayed
    * unchanged.
    */
@@ -222,6 +235,7 @@ function topLevelScope(
   words: WordReader,
   reparser: BashReparser,
   speller: ArgumentSpeller | undefined,
+  wrappers?: WrapperVocabulary,
 ): UnitScope {
   const scope: UnitScope = {
     writesViaRedirect: false,
@@ -231,7 +245,8 @@ function topLevelScope(
     reparser,
     executedDepth: 0,
   };
-  return speller === undefined ? scope : { ...scope, speller };
+  const relayed = wrappers === undefined ? scope : { ...scope, wrappers };
+  return speller === undefined ? relayed : { ...relayed, speller };
 }
 
 /**
@@ -243,8 +258,12 @@ function topLevelScope(
  * {@link collectHostedCommands} resets it: a redirect established outside the
  * region is the enclosing statement's, not the region's.
  */
-function salvagedScope(words: WordReader, reparser: BashReparser): UnitScope {
-  return {
+function salvagedScope(
+  words: WordReader,
+  reparser: BashReparser,
+  wrappers?: WrapperVocabulary,
+): UnitScope {
+  const scope: UnitScope = {
     writesViaRedirect: false,
     parseUnresolved: true,
     salvaged: true,
@@ -252,6 +271,7 @@ function salvagedScope(words: WordReader, reparser: BashReparser): UnitScope {
     reparser,
     executedDepth: 0,
   };
+  return wrappers === undefined ? scope : { ...scope, wrappers };
 }
 
 /**
@@ -276,8 +296,9 @@ function executedScope(scope: UnitScope, executed: ExecutedUnit): UnitScope {
     reparser: scope.reparser,
     executedDepth: scope.executedDepth + 1,
   };
+  const relayed = scope.wrappers === undefined ? fresh : { ...fresh, wrappers: scope.wrappers };
   const speller = spellerOfWords(executed.words);
-  return speller === undefined ? fresh : { ...fresh, speller };
+  return speller === undefined ? relayed : { ...relayed, speller };
 }
 
 /**
@@ -440,9 +461,14 @@ export function collectCommands(
   words: WordReader,
   reparser: BashReparser,
   speller?: ArgumentSpeller,
+  wrappers?: WrapperVocabulary,
 ): BashCommand[] {
   const out: BashCommand[] = [];
-  collectCommandsInto(node, topLevelScope(words, reparser, speller), out);
+  collectCommandsInto(
+    node,
+    topLevelScope(words, reparser, speller, wrappers),
+    out,
+  );
   return out;
 }
 
@@ -460,9 +486,10 @@ export function collectSalvagedCommands(
   node: TSNode,
   words: WordReader,
   reparser: BashReparser,
+  wrappers?: WrapperVocabulary,
 ): BashCommand[] {
   const out: BashCommand[] = [];
-  collectCommandsInto(node, salvagedScope(words, reparser), out);
+  collectCommandsInto(node, salvagedScope(words, reparser, wrappers), out);
   return out;
 }
 
@@ -672,6 +699,7 @@ interface UnitFacts {
   readonly executedUnit?: string;
   readonly executedUnitSpellings?: readonly string[];
   readonly floorExemption?: FloorExemption;
+  readonly wrapperFloor?: "inherit";
   readonly executedCommandUnits?: readonly BashCommand[];
   readonly spellings?: readonly string[];
   readonly runsNothing?: true;
@@ -688,6 +716,7 @@ function makeUnit(
     executedUnit,
     executedUnitSpellings,
     floorExemption,
+    wrapperFloor,
     executedCommandUnits,
     spellings,
     runsNothing,
@@ -705,10 +734,12 @@ function makeUnit(
       : { ...named, executedUnitSpellings };
   const exempted =
     floorExemption === undefined ? spelled : { ...spelled, floorExemption };
+  const inheriting =
+    wrapperFloor === undefined ? exempted : { ...exempted, wrapperFloor };
   const running =
     executedCommandUnits === undefined
-      ? exempted
-      : { ...exempted, executedCommandUnits };
+      ? inheriting
+      : { ...inheriting, executedCommandUnits };
   const marked: BashCommand = scope.parseUnresolved
     ? { ...running, parseUnresolved: true }
     : running;
@@ -747,12 +778,13 @@ function makeCommandUnit(
   } = {},
 ): BashCommand {
   const { text, words } = readCommandUnit(node, scope);
-  const peeled = executedUnitOf(text, words);
+  const peeled = executedUnitOf(text, words, scope.wrappers);
   const executed = peeled === null ? null : asBareCommand(peeled);
   const executedUnit = executed?.text;
+  const wrapperKind = classifyWrapperWords(words, scope.wrappers);
   return makeUnit(text, scope, {
     spellings: spellingsOf(text, words, scope.words),
-    wrapperKind: classifyWrapperWords(words),
+    wrapperKind,
     executedUnit,
     executedUnitSpellings:
       executed === null
@@ -760,7 +792,12 @@ function makeCommandUnit(
         : spellingsOf(executed.text, executed.words, scope.words),
     floorExemption:
       known.floorExemption ??
-      floorExemptionOf(words, redirectedScope(node, scope)),
+      floorExemptionOf(words, redirectedScope(node, scope), scope.wrappers),
+    wrapperFloor:
+      wrapperKind === "indirection" &&
+      wrapperInheritsFloor(words, scope.wrappers)
+        ? "inherit"
+        : undefined,
     executedCommandUnits:
       executed === null || known.executedCommandEnumerated
         ? undefined

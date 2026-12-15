@@ -1,4 +1,5 @@
 import type { AccessPath } from "#src/access-intent/access-path";
+import type { WrapperVocabulary } from "#src/access-intent/bash/wrapper-analysis";
 import { PATH_BEARING_TOOLS } from "#src/access-intent/path-surfaces";
 import { getPathBearingToolPath } from "#src/access-intent/tool-input-path";
 import {
@@ -135,6 +136,7 @@ function valueSessionOption(
   gateSurface: string,
   check: PermissionCheckResult,
   coveredDenies: CoveredDenies,
+  bashWrappers?: WrapperVocabulary,
 ): SessionOption {
   const askingUnits = check.askingUnits ?? [];
   if (gateSurface === "bash" && askingUnits.length > 1) {
@@ -149,6 +151,7 @@ function valueSessionOption(
             ? { exact: true }
             : {}),
         })),
+        bashWrappers,
       ),
     );
   }
@@ -173,6 +176,7 @@ function valueSessionOption(
     gateSurface,
     check,
     coveredDenies,
+    bashWrappers,
   );
   return {
     approval: SessionApproval.single(suggestion.surface, suggestion.pattern),
@@ -193,6 +197,7 @@ function suggestValueSessionPattern(
   gateSurface: string,
   check: PermissionCheckResult,
   coveredDenies: CoveredDenies,
+  bashWrappers?: WrapperVocabulary,
 ): SessionApprovalSuggestion {
   if (classifyToolKind(toolName) === "mcp-tool") {
     return suggestExactSessionPattern(gateSurface, toolName.trim());
@@ -201,11 +206,13 @@ function suggestValueSessionPattern(
     return suggestBashSessionPattern(
       deriveSuggestionValue(gateSurface, check),
       coveredDenies,
+      bashWrappers,
     );
   }
   return suggestSessionPattern(
     gateSurface,
     deriveSuggestionValue(gateSurface, check),
+    bashWrappers,
   );
 }
 
@@ -221,6 +228,12 @@ interface ToolGateOptions {
    * label's accuracy, never a bypass.
    */
   denyCoverage?: DenyCoverage;
+  /**
+   * The configured command wrappers (`bashWrappers`), so a session suggestion
+   * for a declared wrapper keeps the wrapper's words literal instead of
+   * generalizing it to `<wrapper> *`.
+   */
+  bashWrappers?: WrapperVocabulary;
 }
 
 /**
@@ -233,7 +246,7 @@ export function describeToolGate(
   tcc: ToolCallContext,
   check: PermissionCheckResult,
   formatter: ToolPreviewFormatter,
-  { pathAccess, shell, denyCoverage }: ToolGateOptions = {},
+  { pathAccess, shell, denyCoverage, bashWrappers }: ToolGateOptions = {},
 ): GateDescriptor {
   const gateSurface = gateSurfaceOf(tcc.toolName, shell);
   const coveredDenies: CoveredDenies = denyCoverage
@@ -253,12 +266,18 @@ export function describeToolGate(
 
   // The chain's session option and the units a narrowing reads share one
   // stamping of each asking unit's covered denies.
-  const stamped = withCoveredDenies(check, coveredDenies);
+  const stamped = withCoveredDenies(check, coveredDenies, bashWrappers);
 
   // The session approval and label for the "for this session" option.
   const sessionOption = pathAccess
     ? pathSessionOption(gateSurface, pathAccess)
-    : valueSessionOption(tcc.toolName, gateSurface, stamped, coveredDenies);
+    : valueSessionOption(
+        tcc.toolName,
+        gateSurface,
+        stamped,
+        coveredDenies,
+        bashWrappers,
+      );
 
   const payload = buildToolAskPayload({
     check,
@@ -324,12 +343,17 @@ export function describeToolGate(
 function withCoveredDenies(
   check: PermissionCheckResult,
   coveredDenies: CoveredDenies,
+  bashWrappers?: WrapperVocabulary,
 ): PermissionCheckResult {
   if (check.askingUnits === undefined) return check;
   return {
     ...check,
     askingUnits: check.askingUnits.map((unit) => {
-      const denies = bashCoveredDenies(unit.command, coveredDenies);
+      const denies = bashCoveredDenies(
+        unit.command,
+        coveredDenies,
+        bashWrappers,
+      );
       return denies.length === 0 ? unit : { ...unit, coveredDenies: denies };
     }),
   };

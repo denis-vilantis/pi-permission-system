@@ -15,6 +15,7 @@ import { parseUnresolvedWithin } from "./parse-health";
 import { type BashReparser, getParser, getWarmBashParser } from "./parser";
 import { ShellVariables } from "./shell-variable-expansion";
 import { withSalvagedRoots } from "./unresolved-salvage";
+import type { WrapperVocabulary } from "./wrapper-analysis";
 
 export type { BashCommand, BashExternalPath, BashPathRuleCandidate };
 
@@ -30,6 +31,8 @@ export interface BashParseOptions {
    * pure-reader core proves nothing about. Absent means none.
    */
   readonly commandEffects?: DeclaredCommandEffects;
+  /** The config-declared wrapper vocabulary (`bashWrappers`). */
+  readonly wrappers?: WrapperVocabulary;
 }
 
 /**
@@ -110,19 +113,29 @@ export class BashProgram {
         const words = new WordReader(
           ShellVariables.scan([tree.rootNode, ...salvaged]),
         );
+        const wrappers = options?.wrappers;
         const { externalAccesses, ruleCandidates, argumentSpellings } =
           new BashPathResolver(
             normalizer,
             words,
             options?.workdir,
-            options?.commandEffects,
+            commandEffectsWithoutDeclaredWrappers(
+              options?.commandEffects,
+              wrappers,
+            ),
           ).resolve(tree.rootNode, salvaged, command);
         return new BashProgram(
           command,
           [
-            ...collectCommands(tree.rootNode, words, parser, argumentSpellings),
+            ...collectCommands(
+              tree.rootNode,
+              words,
+              parser,
+              argumentSpellings,
+              wrappers,
+            ),
             ...salvaged.flatMap((root) =>
-              collectSalvagedCommands(root, words, parser),
+              collectSalvagedCommands(root, words, parser, wrappers),
             ),
           ],
           externalAccesses,
@@ -212,6 +225,28 @@ export class BashProgram {
   readsVerbatim(): boolean {
     return this.spelledVerbatim;
   }
+}
+
+/**
+ * `commandEffects` with any entry keyed by a config-declared wrapper removed.
+ *
+ * A wrapper's arguments carry the command it runs, so no `commandEffects`
+ * declaration describes them (ADR 0013 §11); for the built-in wrapper names
+ * the token collector skips the declaration itself, and a declared wrapper
+ * arrives here with its entry stripped so it is never read either.
+ */
+function commandEffectsWithoutDeclaredWrappers(
+  declared: DeclaredCommandEffects | undefined,
+  wrappers: WrapperVocabulary | undefined,
+): DeclaredCommandEffects | undefined {
+  if (declared === undefined || wrappers === undefined) return declared;
+  const names = Object.keys(declared).filter((name) =>
+    Object.hasOwn(wrappers, name),
+  );
+  if (names.length === 0) return declared;
+  return Object.fromEntries(
+    Object.entries(declared).filter(([name]) => !Object.hasOwn(wrappers, name)),
+  );
 }
 
 /**

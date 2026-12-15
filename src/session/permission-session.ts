@@ -269,6 +269,16 @@ export class PermissionSession implements ToolCallGateInputs {
   }
 
   /**
+   * The configured command wrappers (`bashWrappers`), keyed by command
+   * basename. `undefined` when none are configured. Relayed into the gate
+   * pipeline's single bash parse so declared vocabulary and floors reach every
+   * bash surface.
+   */
+  getBashWrappers(): ReadonlyExtensionConfig["bashWrappers"] {
+    return this.config.bashWrappers;
+  }
+
+  /**
    * The user's `commandEffects` declarations, scope stamped, which the gate
    * pipeline hands to `BashProgram.parse` so a declared command's operands
    * route by their declared effect.

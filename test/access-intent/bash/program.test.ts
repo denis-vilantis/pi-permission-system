@@ -2799,3 +2799,113 @@ describe("BashProgram: arithmetic host marks", () => {
     }
   });
 });
+
+
+describe("BashProgram: a config-declared wrapper vocabulary", () => {
+  const normalizer = new PathNormalizer(
+    pathFlavorForPlatform(process.platform),
+    process.cwd(),
+  );
+
+  beforeEach(() => {
+    realpathSync.mockReset();
+    realpathSync.mockImplementation((p: string) => p);
+  });
+
+  it("classifies a declared prefix wrapper and peels its subcommand", async () => {
+    const program = await BashProgram.parse("rtk git push", normalizer, {
+      wrappers: { rtk: { floor: "inherit" } },
+    });
+    expect(program.commands()).toEqual([
+      {
+        text: "rtk git push",
+        wrapperKind: "indirection",
+        executedUnit: "git push",
+        floorExemption: "declared",
+        wrapperFloor: "inherit",
+        executedCommandUnits: [{ text: "git push" }],
+      },
+    ]);
+  });
+
+  it("leaves an undeclared wrapper ordinary", async () => {
+    const program = await BashProgram.parse("rtk git push", normalizer);
+    expect(program.commands()).toEqual([{ text: "rtk git push" }]);
+  });
+
+  it("floors a declared wrapper that does not inherit", async () => {
+    const program = await BashProgram.parse("rtk git push", normalizer, {
+      wrappers: { rtk: {} },
+    });
+    expect(program.commands()).toEqual([
+      {
+        text: "rtk git push",
+        wrapperKind: "indirection",
+        executedUnit: "git push",
+        executedCommandUnits: [{ text: "git push" }],
+      },
+    ]);
+  });
+
+  it("applies a built-in floor declaration without changing its arity", async () => {
+    const program = await BashProgram.parse("xargs -I{} rm {}", normalizer, {
+      wrappers: { xargs: { floor: "inherit" } },
+    });
+    expect(program.commands()).toEqual([
+      {
+        text: "xargs -I{} rm {}",
+        wrapperKind: "indirection",
+        executedUnit: "rm {}",
+        floorExemption: "declared",
+        wrapperFloor: "inherit",
+        executedCommandUnits: [{ text: "rm {}" }],
+      },
+    ]);
+  });
+
+  it("peels the live config's nix exec wrapper and re-parses its executed command", async () => {
+    const program = await BashProgram.parse(
+      "nix develop -c git push",
+      normalizer,
+      {
+        wrappers: {
+          nix: {
+            kind: "exec",
+            execFlags: ["-c", "--command"],
+            floor: "inherit",
+          },
+        },
+      },
+    );
+    expect(program.commands()).toEqual([
+      {
+        text: "nix develop -c git push",
+        wrapperKind: "indirection",
+        executedUnit: "git push",
+        floorExemption: "declared",
+        wrapperFloor: "inherit",
+        executedCommandUnits: [{ text: "git push" }],
+      },
+    ]);
+  });
+
+  it("never reads a commandEffects declaration keyed by a declared wrapper", async () => {
+    const commandEffects = {
+      rtk: {
+        scope: "global" as const,
+        entry: { effects: [] as const },
+      },
+    };
+    const program = await BashProgram.parse("rtk x /etc/passwd", normalizer, {
+      wrappers: { rtk: {} },
+      commandEffects,
+    });
+    expect(
+      program
+        .externalAccesses()
+        .map(({ path, effect }) => ({ path: path.value(), effect })),
+    ).toEqual([
+      { path: "/etc/passwd", effect: UNPROVEN_EFFECT },
+    ]);
+  });
+});

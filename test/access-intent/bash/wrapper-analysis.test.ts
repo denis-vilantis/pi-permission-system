@@ -6,6 +6,9 @@ import {
   executedUnitOf,
   floorExemptionOf,
   inlineShellPayloadIndex,
+  isBuiltinWrapperName,
+  sessionCommandIndex,
+  wrapperInheritsFloor,
 } from "#src/access-intent/bash/wrapper-analysis";
 
 /**
@@ -1085,6 +1088,267 @@ describe("floorExemptionOf", () => {
       ["doas -- cat x", "the end of options"],
     ])("is transparent: %s (%s)", (unit) => {
       expect(isTransparent(unit)).toBe(true);
+    });
+  });
+});
+
+
+describe("a config-declared wrapper vocabulary", () => {
+  describe("classifyWrapperWords", () => {
+    it("is not a wrapper until the vocabulary names it", () => {
+      expect(classifyWrapperWords(words("rtk git push"))).toBeUndefined();
+      expect(classifyWrapperWords(words("rtk git push"), { rtk: {} })).toBe(
+        "indirection",
+      );
+    });
+
+    it("classifies a declared prefix wrapper by default", () => {
+      expect(
+        classifyWrapperWords(words("rtk git push"), { rtk: { kind: "prefix" } }),
+      ).toBe("indirection");
+    });
+
+    it("is a wrapper only after its exec flag is present", () => {
+      const vocabulary = {
+        myfind: { kind: "exec" as const, execFlags: ["-run"] },
+      };
+      expect(
+        classifyWrapperWords(words("myfind . -name x"), vocabulary),
+      ).toBeUndefined();
+      expect(
+        classifyWrapperWords(words("myfind . -run rm"), vocabulary),
+      ).toBe("indirection");
+    });
+
+    it("reads a declared wrapper by its basename", () => {
+      expect(
+        classifyWrapperWords(words("/usr/bin/rtk git push"), { rtk: {} }),
+      ).toBe("indirection");
+    });
+  });
+
+  describe("executedUnitOf", () => {
+    it("peels a declared prefix wrapper to its subcommand", () => {
+      expect(
+        executedUnitOf("rtk git push", words("rtk git push"), { rtk: {} })
+          ?.text,
+      ).toBe("git push");
+    });
+
+    it("skips the option values the declaration names", () => {
+      const unit = "mytool -o out git push";
+      expect(executedUnitOf(unit, words(unit), { mytool: {} })?.text).toBe(
+        "out git push",
+      );
+      expect(
+        executedUnitOf(unit, words(unit), {
+          mytool: { valueTakingOptions: ["-o"] },
+        })?.text,
+      ).toBe("git push");
+    });
+
+    it("skips a leading operand the declaration names", () => {
+      const unit = "myrun 5 git push";
+      expect(executedUnitOf(unit, words(unit), { myrun: {} })?.text).toBe(
+        "5 git push",
+      );
+      expect(
+        executedUnitOf(unit, words(unit), {
+          myrun: { leadingOperand: true },
+        })?.text,
+      ).toBe("git push");
+    });
+
+    it("peels a declared exec wrapper after its exec flag", () => {
+      const vocabulary = {
+        myfind: { kind: "exec" as const, execFlags: ["-run"] },
+      };
+      expect(
+        executedUnitOf(
+          "myfind . -run rm {}",
+          words("myfind . -run rm {}"),
+          vocabulary,
+        )?.text,
+      ).toBe("rm {}");
+    });
+
+    it("peels the live config's nix declaration to the command after -c", () => {
+      const vocabulary = {
+        nix: {
+          kind: "exec" as const,
+          execFlags: ["-c", "--command"],
+          floor: "inherit" as const,
+        },
+      };
+      const unit = "nix develop -c git push";
+      expect(executedUnitOf(unit, words(unit), vocabulary)).toMatchObject({
+        text: "git push",
+      });
+    });
+  });
+
+  describe("floorExemptionOf", () => {
+    const vocabulary = { rtk: { floor: "inherit" as const } };
+
+    it("earns the declared exemption for a literal subcommand", () => {
+      expect(
+        floorExemptionOf(
+          words("rtk git push"),
+          { writesViaRedirect: false },
+          vocabulary,
+        ),
+      ).toBe("declared");
+    });
+
+    it("keeps the floor without the declaration", () => {
+      expect(
+        floorExemptionOf(words("rtk git push"), {
+          writesViaRedirect: false,
+        }),
+      ).toBeUndefined();
+    });
+
+    it("prefers a more specific audited reason", () => {
+      expect(
+        floorExemptionOf(
+          words("xargs grep foo"),
+          { writesViaRedirect: false },
+          { xargs: { floor: "inherit" } },
+        ),
+      ).toBe("core-reader");
+    });
+
+    it("still refuses an inline-shell payload", () => {
+      expect(
+        floorExemptionOf(
+          words("rtk sh -c 'rm x'"),
+          { writesViaRedirect: false },
+          vocabulary,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("still refuses a head that is not a literal command name", () => {
+      expect(
+        floorExemptionOf(
+          words("rtk time $(echo rm)"),
+          { writesViaRedirect: false },
+          vocabulary,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("keeps the floor for a declared exec wrapper with no exec flag present", () => {
+      expect(
+        floorExemptionOf(
+          words("myfind / -name x"),
+          { writesViaRedirect: false },
+          { myfind: { kind: "exec", execFlags: ["-run"], floor: "inherit" } },
+        ),
+      ).toBeUndefined();
+    });
+  });
+
+  describe("built-in wrapper arity stays read-only", () => {
+    it("ignores a built-in's declared value-taking options", () => {
+      const unit = "timeout -s KILL 10 grep foo";
+      expect(
+        executedUnitOf(unit, words(unit), {
+          timeout: { valueTakingOptions: [] },
+        })?.text,
+      ).toBe("grep foo");
+    });
+
+    it("ignores a built-in's declared exec flags", () => {
+      expect(
+        classifyWrapperWords(words("find . -name x"), {
+          find: { kind: "exec", execFlags: ["-name"] },
+        }),
+      ).toBeUndefined();
+      expect(
+        classifyWrapperWords(words("find . -exec rm {} \\;"), {
+          find: { floor: "inherit" },
+        }),
+      ).toBe("indirection");
+    });
+
+    it("honors a built-in's floor declaration", () => {
+      const vocabulary = { xargs: { floor: "inherit" as const } };
+      expect(
+        floorExemptionOf(
+          words("xargs git push"),
+          { writesViaRedirect: false },
+          vocabulary,
+        ),
+      ).toBe("declared");
+      expect(wrapperInheritsFloor(words("xargs git push"), vocabulary)).toBe(
+        true,
+      );
+    });
+
+    it("names the audited vocabulary as built-in", () => {
+      for (const name of [
+        "sudo",
+        "xargs",
+        "bash",
+        "eval",
+        "find",
+        "fd",
+        "watch",
+      ]) {
+        expect(isBuiltinWrapperName(name)).toBe(true);
+      }
+      expect(isBuiltinWrapperName("rtk")).toBe(false);
+    });
+  });
+
+  describe("exec flags never become find's terminator", () => {
+    const vocabulary = {
+      nix: {
+        kind: "exec" as const,
+        execFlags: ["-c", "--command"],
+        floor: "inherit" as const,
+      },
+    };
+
+    it("keeps a `+` after a declared wrapper's command as the command's own word", () => {
+      const unit = "nix develop -c echo -delete + /etc/passwd";
+      expect(executedUnitOf(unit, words(unit), vocabulary)?.text).toBe(
+        "echo -delete + /etc/passwd",
+      );
+    });
+
+    it("does not truncate the nested find clause at its terminator behind a declared wrapper", () => {
+      const unit = "nix develop -c find / -exec cat {} + -delete";
+      expect(executedUnitOf(unit, words(unit), vocabulary)?.text).toBe(
+        "cat {}",
+      );
+    });
+  });
+
+  describe("sessionCommandIndex", () => {
+    it("peels a declared prefix wrapper so the suggestion keeps its words literal", () => {
+      expect(
+        sessionCommandIndex(["rtk", "git", "push"], { rtk: {} }),
+      ).toBe(1);
+    });
+
+    it("returns 0 without the declaration, which is why the vocabulary must be passed", () => {
+      expect(sessionCommandIndex(["rtk", "git", "push"])).toBe(0);
+    });
+
+    it("keeps the exact text when the wrapper layer carries an option", () => {
+      expect(
+        sessionCommandIndex(["mytool", "-o", "out", "git", "push"], {
+          mytool: { valueTakingOptions: ["-o"] },
+        }),
+      ).toBeNull();
+    });
+
+    it("keeps the exact text for an opaque shell payload behind a declared wrapper", () => {
+      expect(
+        sessionCommandIndex(["rtk", "sh", "-c", "'rm x'"], { rtk: {} }),
+      ).toBeNull();
     });
   });
 });

@@ -9,7 +9,10 @@ import {
   type DeclaredCommandEffects,
   NO_DECLARED_COMMAND_EFFECTS,
 } from "#src/config/command-effects-config";
-import type { ShellToolsConfig } from "#src/config/config-schema";
+import type {
+  BashWrappersConfig,
+  ShellToolsConfig,
+} from "#src/config/config-schema";
 import type { SkillPromptEntry } from "#src/exposure/skill-prompt-sanitizer";
 import { resolveBashCommandCheck } from "#src/handlers/gates/bash-command";
 import type { GateDescriptor } from "#src/handlers/gates/descriptor";
@@ -29,7 +32,11 @@ import {
 import type { Ruleset } from "#src/policy/rule";
 import type { SessionApprovalRecorder } from "#src/session/session-approval-recorder";
 import type { ToolPreviewFormatterOptions } from "#src/tool-input/tool-preview-formatter";
-import type { PermissionCheckResult, PermissionState } from "#src/types";
+import type {
+  DeepReadonly,
+  PermissionCheckResult,
+  PermissionState,
+} from "#src/types";
 import { DECIDED_BY_HUMAN } from "./decision-fixtures";
 import { makeCheckResult } from "./handler-fixtures";
 import { createInMemoryGlobalManager } from "./manager-harness";
@@ -328,6 +335,7 @@ export function makeGateInputs(
     getPathNormalizer?: () => PathNormalizer;
     getShellToolAliases?: () => ShellToolsConfig | undefined;
     getCommandEffects?: () => DeclaredCommandEffects;
+    getBashWrappers?: () => DeepReadonly<BashWrappersConfig> | undefined;
   } = {},
 ): ToolCallGateInputs {
   return {
@@ -361,6 +369,9 @@ export function makeGateInputs(
     getCommandEffects:
       overrides.getCommandEffects ??
       vi.fn<() => DeclaredCommandEffects>(() => NO_DECLARED_COMMAND_EFFECTS),
+    getBashWrappers:
+      overrides.getBashWrappers ??
+      vi.fn<() => DeepReadonly<BashWrappersConfig> | undefined>(() => undefined),
   };
 }
 
